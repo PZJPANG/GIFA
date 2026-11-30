@@ -7,6 +7,12 @@
 
 const $ = (id) => document.getElementById(id);
 const HOLD_RATES = [1.25, 1.5, 2, 2.5, 3];
+const GAMEPAD_NAMES = new Map([
+  ['xinput', 'Xbox / XInput'],
+  ['dualshock4', 'PS4 DualShock 4'],
+  ['dualsense', 'PS5 DualSense'],
+  ['dualsense-edge', 'PS5 DualSense Edge']
+]);
 
 const state = {
   boot: null,
@@ -20,13 +26,18 @@ const state = {
 
 /** 自动定心失败的原因 → 给用户看的话 */
 const AUTO_CENTER_FAIL = {
-  paused: '视频没在播放，先播放再点自动定心',
-  timeout: '没学会圆心：画面里可能没有小地图，或角色一直没转向，再点一次并让角色转个身',
+  paused: '请先播放一段有小地图的画面',
+  timeout: '没能对准：请播放一段小地图清楚、角色有转向的画面再试',
   disabled: '先打开「显示方位箭头」',
-  'no-roi': '还没框选视频里的小地图',
+  'no-roi': '没有可用的视频小地图布局',
   'no-video': '浮窗里还没载入视频，先启动跟跑',
-  reset: '已取消',
-  'save-failed': '已对准，但写入标定失败'
+  'save-failed': '布局已切换或修改，本次结果未保存'
+};
+
+const LAYOUT_FAIL = {
+  name: '请填写布局名称',
+  duplicate: '已有同名布局，请换个名字',
+  invalid: '布局已变更，请重新选择'
 };
 
 /* ------------------------------------------------------------------ 启动 */
@@ -34,7 +45,16 @@ const AUTO_CENTER_FAIL = {
 document.addEventListener('DOMContentLoaded', init);
 
 async function init() {
+  let initialGamepadModels;
+  window.api.onGamepadDevices((models) => {
+    if (!state.boot) initialGamepadModels = models;
+    else {
+      state.boot.gamepadModels = models;
+      renderGamepadDevices(state.boot.settings);
+    }
+  });
   state.boot = await window.api.boot();
+  if (initialGamepadModels) state.boot.gamepadModels = initialGamepadModels;
   const s = state.boot.settings;
 
   $('ver').textContent = 'v' + (state.boot.version || '');
@@ -47,12 +67,12 @@ async function init() {
   setFloatState(state.boot.floatState);
   fillSettings(s);
   renderHotkeys();
+  renderGamepad();
+  const hotkeysTab = $('tab-hotkeys');
+  if (hotkeysTab.checked) paintGamepadDisc();
+  else hotkeysTab.addEventListener('change', paintGamepadDisc, { once: true });
   applyNav(state.boot.nav);
 
-  // 上次看过的视频先填进输入框，省得每次重新粘。
-  // 分 P 下拉也必须预置到上次那一集：空 <select> 的 value 是 ''，
-  // 点「启动跟跑」时 Number('')||1 会把 lastPart 覆写成 P1，进度就丢了。
-  if (s.lastText) $('url').value = s.lastText;
   renderLastPart(s);
   renderLastWatched(s);
   updateVideoMeta();
@@ -78,12 +98,10 @@ async function init() {
   window.api.onFloatState(setFloatState);
   window.api.onNotice((text) => toast(text));
   window.api.onLogin((nav) => applyNav(nav));
-  // 「③ 自动定心」的结果：主进程写标定成功后还会广播 settings，这里只负责告诉用户
-  window.api.onAutoCenterResult((r) => {
-    if (!r) return;
-    if (r.ok && r.applied) toast(`自动定心完成：圆心已修正 (${r.dx}, ${r.dy})px，已记住`);
-    else if (r.ok) toast('圆心本来就对准了，不用调整');
-    else toast(AUTO_CENTER_FAIL[r.reason] || '自动定心没成功，再试一次', true);
+  window.api.onAutoCenterResult((result) => {
+    if (!result) return;
+    if (result.ok) toast('圆心已对准，布局已更新');
+    else toast(AUTO_CENTER_FAIL[result.reason] || '没能对准圆心，请稍后再试', true);
   });
   // 浮窗改了设置（比如按热键切了穿透）就同步回界面
   window.api.onSettingsChanged((next) => {
@@ -91,29 +109,38 @@ async function init() {
     fillSettings(next);
     // 浮窗换片 / 自动连播下一 P 时，「上次看到」要立刻跟上
     renderLastWatched(next);
-    // 同一个视频里切了 P，启动器的下拉与当前 P 标注也跟着走
-    if (
-      state.video &&
-      next.lastPart &&
-      next.lastPart !== state.video.p &&
-      (!next.lastVideoId || !state.video.id ||
-        String(next.lastVideoId).toLowerCase() === String(state.video.id).toLowerCase())
-    ) {
+    if (state.video && next.lastVideoId && state.video.id &&
+      String(next.lastVideoId).toLowerCase() !== String(state.video.id).toLowerCase()) {
+      state.video = null;
+    }
+    if (!state.video) renderLastPart(next);
+    else if (next.lastPart && next.lastPart !== state.video.p) {
       state.video.p = next.lastPart;
       renderParts();
-      updateVideoMeta();
     }
+    updateVideoMeta();
   });
 }
 
 /* ------------------------------------------------------------ 视频与浮窗 */
 
 function wireVideo() {
-  $('btnLaunch').addEventListener('click', launch);
-  $('btnResume').addEventListener('click', resumeLast);
-  $('url').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') launch();
+  for (const button of document.querySelectorAll('[data-open-pane]')) {
+    button.addEventListener('click', () => {
+      const tab = $(button.dataset.openPane);
+      tab.click();
+      tab.focus({ preventScroll: true });
+    });
+  }
+  $('launchForm').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const text = $('url').value.trim();
+    launch(text, partForLaunch(text, state.boot.settings, $('part').value));
   });
+  $('btnResume').addEventListener('click', resumeLast);
+  const cover = $('resumeCover');
+  cover.addEventListener('load', () => { cover.hidden = false; });
+  cover.addEventListener('error', () => { cover.hidden = true; });
 
   $('part').addEventListener('change', async () => {
     const p = Number($('part').value) || 1;
@@ -130,90 +157,79 @@ function wireVideo() {
   $('btnStop').addEventListener('click', () => window.api.action('stop-float'));
 }
 
-/**
- * 点「启动跟跑」时用第几 P。
- * 输入框里贴了和上次不同的链接 = 换片 → P1；否则沿用下拉里选中的（上次那一集）。
- * 抽成纯函数便于离线回归。
- */
-function partForLaunch(text, s, selValue) {
-  const t = String(text || '').trim();
-  const last = String((s && s.lastText) || '').trim();
-  if (t && last && t !== last) return 1;
-  const n = Number(selValue);
-  if (Number.isFinite(n) && n > 0) return Math.floor(n);
-  return Math.max(1, Math.floor(Number(s && s.lastPart) || 1));
+function partForLaunch(text, settings, selValue) {
+  const link = String(text || '').trim();
+  if (!link || link !== String(settings?.lastText || '').trim()) return undefined;
+  const selected = Number(selValue);
+  if (Number.isFinite(selected) && selected > 0) return Math.floor(selected);
+  return Math.max(1, Math.floor(Number(settings?.lastPart) || 1));
 }
 
-/** 「继续观看」：把记录填回去，再走正常的启动流程 */
-async function resumeLast() {
-  const s = state.boot.settings;
-  if (!s.lastText) {
+function resumeLast() {
+  const { lastText, lastPart } = state.boot.settings;
+  if (!lastText) {
     toast('还没有观看记录', true);
     return;
   }
-  $('url').value = s.lastText;
-  const p = Math.max(1, Number(s.lastPart) || 1);
-  if (!state.video) renderLastPart(s);
-  $('part').value = String(p);
-  await launch();
+  return launch(lastText, Math.max(1, Number(lastPart) || 1));
 }
 
-async function launch() {
-  const text = $('url').value.trim();
-  if (!text && !state.boot.settings.lastText) {
+function renderLaunchLabel() {
+  const label = $('launchLabel');
+  if ($('btnLaunch').disabled) label.textContent = '载入中…';
+  else label.textContent = state.floatRunning ? '播放此链接' : '打开浮窗';
+}
+
+async function launch(text, part) {
+  const launchButton = $('btnLaunch');
+  if (launchButton.disabled) return;
+  if (!text) {
     toast('先粘一个 B 站链接', true);
     $('url').focus();
     return;
   }
 
-  $('btnLaunch').disabled = true;
-  $('btnLaunch').textContent = '载入中…';
+  launchButton.disabled = true;
+  $('btnResume').disabled = true;
+  renderLaunchLabel();
 
   try {
-    if (text) {
-      const p = partForLaunch(text, state.boot.settings, $('part').value);
-      const res = await window.api.load({ text, p });
-      if (!res.ok) {
-        toast(res.message || '载入失败', true);
-        return;
-      }
-      state.video = {
-        text,
-        id: res.id,
-        title: res.title || '',
-        pages: res.pages || [],
-        p: res.p
-      };
-      // 本地先同步一次：bili:load 的广播是异步的，紧接着再点「启动跟跑」
-      // 不能因为快照还没刷新就被误判成「换片」而退回 P1。
-      Object.assign(state.boot.settings, {
-        lastText: text,
-        lastPart: res.p,
-        lastTitle: res.title || '',
-        lastVideoId: res.id,
-        lastPageCount: (res.pages || []).length,
-        lastWatchedAt: Date.now()
-      });
-      renderParts();
-      renderLastWatched(state.boot.settings);
-      updateVideoMeta();
-      // 换视频后「已标定 N 处」要按新视频的记录重算，否则一直显示上一个视频的数字
-      fillSettings(state.boot.settings);
+    const result = await window.api.load({ text, p: part });
+    if (!result.ok) {
+      toast(result.message || '载入失败', true);
+      return;
     }
+    state.video = { text, id: result.id, title: result.title || '', pages: result.pages || [], p: result.p };
+    const previous = state.boot.settings;
+    const sameVideo = previous.lastVideoId === result.id;
+    Object.assign(previous, {
+      lastText: text,
+      lastPart: result.p,
+      lastTitle: result.title || (sameVideo ? previous.lastTitle : ''),
+      lastCover: result.cover || '',
+      lastVideoId: result.id,
+      lastPageCount: state.video.pages.length || (sameVideo ? previous.lastPageCount : 0),
+      lastWatchedAt: Date.now()
+    });
+    renderParts();
+    renderLastWatched(previous);
+    updateVideoMeta();
 
+    const wasRunning = state.floatRunning;
     await window.api.action('start-float');
-    // 浮窗已经在跑的时候不能只切窗口，得让它换片
-    if (state.floatRunning && text) {
-      await window.api.action('float-load', { text, p: (state.video && state.video.p) || 1 });
-    }
-    toast('浮窗已启动，按 Alt+H 可以随时隐藏');
+    if (wasRunning) await window.api.action('float-load', { text, p: result.p });
+    const hideKey = state.boot.settings.hotkeys?.toggleVisible;
+    const message = wasRunning ? '视频已载入' : '浮窗已打开';
+    toast(hideKey ? `${message}，${prettify(hideKey)} 可隐藏` : message);
+  } catch {
+    toast('没能启动播放，请重试', true);
   } finally {
-    $('btnLaunch').disabled = false;
-    $('btnLaunch').textContent = '启动跟跑';
+    launchButton.disabled = false;
+    $('btnResume').disabled = false;
+    renderLaunchLabel();
   }
 }
 
-/** 还没载入视频时，先给分 P 下拉一个「上次的 P」占位，避免 launch() 取到空值 */
 function renderLastPart(s) {
   if (state.video) return;
   const sel = $('part');
@@ -293,35 +309,51 @@ function lastWatchedLabel(s) {
   return { name, part: `P${p}${total ? '/' + total : ''}`, when: fmtWatchedAt(s && s.lastWatchedAt) };
 }
 
-function renderLastWatched(s) {
-  const bar = $('resumeBar');
-  const info = lastWatchedLabel(s);
-  if (!info) {
-    bar.hidden = true;
-    return;
+function coverSource(value) {
+  if (typeof value !== 'string' || !value) return '';
+  try {
+    const url = new URL(value.startsWith('//') ? 'https:' + value : value);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port ||
+      !/\.(hdslb|biliimg)\.com$/i.test(url.hostname)) return '';
+    url.protocol = 'https:';
+    return url.href;
+  } catch {
+    return '';
   }
-  bar.hidden = false;
-  const tail = `${info.part}${info.when ? ' · ' + info.when : ''}`;
-  const el = $('resumeInfo');
-  el.innerHTML = `<b>${escapeHtml(info.name)}</b> <span class="dim">· ${escapeHtml(tail)}</span>`;
-  el.title = `${info.name} · ${info.part}${info.when ? ' · ' + info.when : ''}`;
+}
+
+function renderLastWatched(settings) {
+  const bar = $('resumeBar');
+  const info = lastWatchedLabel(settings);
+  bar.hidden = !info || !settings.lastText;
+  if (bar.hidden) return;
+  $('resumeInfo').textContent = info.name;
+  $('resumeInfo').title = [info.name, info.part, info.when].filter(Boolean).join(' · ');
+  $('resumePart').textContent = info.part;
+  $('resumeWhen').textContent = info.when;
+
+  const cover = $('resumeCover');
+  const src = coverSource(settings.lastCover);
+  if ((cover.getAttribute('src') || '') !== src) {
+    cover.hidden = true;
+    if (src) cover.src = src;
+    else cover.removeAttribute('src');
+  }
 }
 
 function updateVideoMeta() {
-  const v = state.video;
-  if (!v) {
-    $('videoMeta').textContent = state.boot.settings.resumeOnLaunch
-      ? '已开启「下次启动自动继续」，启动时直接接着看'
-      : '还没载入视频；点「启动跟跑」开始';
-    return;
-  }
-  const title = v.title || v.id;
-  $('videoMeta').innerHTML =
-    `<b>${escapeHtml(title)}</b> · 当前 P${v.p}${v.pages.length ? '/' + v.pages.length : ''}`;
+  const video = state.video;
+  const fallback = lastWatchedLabel(state.boot.settings);
+  const label = video ? video.title || video.id : fallback?.name || '等待载入视频';
+  const field = $('videoMeta');
+  field.hidden = !$('resumeBar').hidden && label === fallback?.name;
+  field.textContent = label;
+  field.title = label;
 }
 
 function setFloatState(next) {
   const current = typeof next === 'boolean' ? { running: next } : next || {};
+  if (state.floatRunning && !current.running) renderPlaceButton(false);
   state.floatRunning = !!current.running;
   state.immersion = state.floatRunning && !!current.immersion;
   state.hoverFaded = state.immersion && !!current.hoverFaded;
@@ -332,17 +364,38 @@ function setFloatState(next) {
       ? state.hoverFaded ? '沉浸中 · 已变淡' : '沉浸模式'
       : '浮窗运行中';
   badge.className = 'badge ' + (state.floatRunning ? 'on' : 'off');
+  $('playingControls').hidden = !state.floatRunning;
   $('btnStop').disabled = !state.floatRunning;
+  renderLaunchLabel();
   $('setImmersion').checked = state.immersion;
 }
 
 /* ---------------------------------------------------------------- 设置 */
 
-/** 当前视频真正生效的识别区域：优先视频专属记录，其次全局 —— 跟浮窗里 roisFor() 保持一致 */
-function effectiveRois(b, videoId) {
-  const own = videoId && b.roiBy ? b.roiBy[videoId] : null;
-  if (Array.isArray(own) && own.length) return own;
-  return Array.isArray(b.rois) ? b.rois : [];
+function currentLayout() {
+  const bearing = state.boot.settings.bearing;
+  return bearing.layouts.find((layout) => layout.id === bearing.activeLayoutId);
+}
+
+function renderLayouts(bearing) {
+  const select = $('bearingLayout');
+  const current = currentLayout();
+  const options = bearing.layouts.map((layout) => {
+    const option = document.createElement('option');
+    option.value = layout.id;
+    option.textContent = layout.name;
+    return option;
+  });
+  select.replaceChildren(...options);
+  select.value = current?.id || '';
+  const defaultButton = $('btnLayoutDefault');
+  defaultButton.disabled = !current || current.id === bearing.defaultLayoutId;
+  defaultButton.textContent = current?.id === bearing.defaultLayoutId ? '启动默认布局' : '设为启动默认';
+  const canEdit = current && !current.builtIn;
+  for (const id of ['btnPickRoi', 'btnRenameLayout', 'btnDeleteLayout']) $(id).disabled = !canEdit;
+  $('layoutStatus').textContent = current?.centered
+    ? '当前布局已对准圆心，可用于同布局的视频。'
+    : '启用方位箭头后，播放含小地图的片段即可自动定心。';
 }
 
 /**
@@ -361,12 +414,15 @@ function renderPlaybackHints() {
   const immersionKey = prettify(hotkeys.toggleImmersion ?? 'Alt+I');
   const holdKey = prettify(hotkeys.holdSpeed ?? 'F8');
   const cycleKey = prettify(hotkeys.cycleSpeed ?? 'Alt+S');
+  $('homePlayKey').textContent = prettify(hotkeys.togglePlay ?? 'Alt+Space');
+  $('homeHideKey').textContent = prettify(hotkeys.toggleVisible ?? 'Alt+H');
   $('immersionHint').textContent =
-    `按 ${immersionKey} 进入或退出，只保留视频、鼠标穿透，无法拖动或缩放；也可在这里关闭。`;
+    `${immersionKey} 切换。只显示视频，鼠标穿透，退出后恢复窗口。`;
   $('holdRateHint').textContent =
-    `按住 ${holdKey} 临时加速，松开恢复常规倍速；临时值不会替换保存的常规倍速。`;
+    `按住 ${holdKey} 使用这个倍速，松开恢复。`;
   $('cycleSpeedHint').textContent =
-    `按 ${cycleKey} 循环切换常规倍速：1 → 1.25 → 1.5 → 2 倍；可在「快捷键」中修改。`;
+    `${cycleKey} 在 1、1.25、1.5 和 2 倍之间切换。常规倍速会自动保存。`;
+  // mod · 字幕 / 自动暂停 / 弹幕的快捷键提示
   const playKey = prettify(hotkeys.togglePlay ?? 'Alt+Space');
   $('autoPauseHint').textContent =
     `字幕里出现下面的关键词时，这句说完就暂停视频；自己过完剧情后按 ${playKey} 继续。不显示字幕也能用。`;
@@ -379,9 +435,22 @@ function renderPlaybackHints() {
     `游戏里按 ${subKey} 显示 / 隐藏字幕，${subMoveKey} 调整位置 / 锁定；可在「快捷键」中修改。锁定后字幕鼠标穿透，不挡游戏操作。`;
 }
 
+function renderGamepadDevices(settings) {
+  const enabled = settings.gamepad?.enabled !== false;
+  const models = state.boot.gamepadModels || [];
+  const names = Array.from(new Set(models.map((model) => GAMEPAD_NAMES.get(model)).filter(Boolean)));
+  const text = !enabled ? '后台手柄检测已关闭' : names.length
+    ? `已识别 ${names.join('、')}`
+    : '等待手柄输入。连接后动一下摇杆即可检查识别状态。';
+  const status = $('gamepadStatus');
+  if (status.textContent !== text) status.textContent = text;
+}
+
 function fillSettings(settings) {
   $('setPin').checked = !!settings.pinned;
   $('setPass').checked = !!settings.clickThrough;
+  $('setGamepadEnabled').checked = settings.gamepad?.enabled !== false;
+  renderGamepadDevices(settings);
   $('setImmersion').checked = state.immersion;
   $('setHoverFade').checked = settings.hoverFadeEnabled !== false;
   const holdRate = Number(settings.holdPlaybackRate);
@@ -400,20 +469,13 @@ function fillSettings(settings) {
 
   const b = settings.bearing || {};
   $('setBearing').checked = !!b.enabled;
+  // mod · 博主位置点 / 方向提示
   $('setLocate').checked = b.locate !== false;
-  const turn = settings.turn || {};
-  $('setTurn').checked = turn.enabled !== false;
+  $('setTurn').checked = (settings.turn || {}).enabled !== false;
   $('setBearingSize').value = String(b.radius ?? 110);
   $('sizeVal').textContent = String(b.radius ?? 110);
 
-  // 数量要按「这个视频实际会用到的」算，直接用全局 rois 会和浮窗对不上
-  const n = effectiveRois(b, state.video && state.video.id).length;
-  const done = !!(b.calibrated && n);
-  $('btnPickRoi').textContent = done
-    ? `① 框选小地图（已标定 ${n} 处）`
-    : '① 框选视频里的小地图（未标定）';
-  // 标定过的那一步打个绿勾，一眼能看出两步走到哪了
-  $('btnPickRoi').classList.toggle('done', done);
+  renderLayouts(b);
 
   const sub = settings.subtitle || {};
   $('setSubtitle').checked = !!sub.enabled;
@@ -627,7 +689,7 @@ function wireSettings() {
  */
 function renderPlaceButton(placing) {
   state.placing = !!placing;
-  $('btnPlace').textContent = placing ? '锁定位置' : '② 拖到我的游戏小地图上';
+  $('btnPlace').textContent = placing ? '锁定位置' : '摆放方位标记';
   // 摆放中整颗按钮高亮，提醒「再点一次才算锁定」
   $('btnPlace').classList.toggle('active', !!placing);
 }
@@ -640,6 +702,49 @@ async function syncPlaceButton() {
   }
 }
 
+async function changeLayout(command, message) {
+  try {
+    const result = await window.api.updateBearingLayout(command);
+    if (result.bearing) state.boot.settings.bearing = result.bearing;
+    fillSettings(state.boot.settings);
+    if (!result.ok) toast(LAYOUT_FAIL[result.reason] || '布局未保存，请重试', true);
+    else if (message) toast(message);
+    return result.ok;
+  } catch {
+    fillSettings(state.boot.settings);
+    toast('布局未保存，请重试', true);
+    return false;
+  }
+}
+
+function showLayoutNameForm(mode) {
+  const form = $('layoutNameForm');
+  const layout = currentLayout();
+  form.dataset.mode = mode;
+  form.dataset.id = layout?.id || '';
+  $('layoutName').value = mode === 'rename' ? layout.name : '';
+  $('btnSaveLayoutName').textContent = mode === 'rename' ? '保存名称' : '去框选';
+  form.hidden = false;
+  $('layoutName').focus();
+  $('layoutName').select();
+}
+
+async function startLayoutCalibration(command) {
+  try {
+    const result = await window.api.action('calib', command);
+    if (result === true) return true;
+    if (result === 'click-through') {
+      toast('请先在「浮窗」关闭鼠标穿透，再框选', true);
+      return false;
+    }
+  } catch {
+    toast('未能打开框选，请重试', true);
+    return false;
+  }
+  toast('请先启动跟跑并找到视频里的小地图', true);
+  return false;
+}
+
 /** 位置点的实时状态（叠加层 → 主进程 → 这里） */
 function renderLocateState(s) {
   if (!s) return;
@@ -647,8 +752,8 @@ function renderLocateState(s) {
   // 等待中时主进程会附带「卡在哪一段」
   const waitReason = {
     'video-paused': '视频暂停中',
-    'video-no-map': '视频里的小地图还没被识别（红箭头也不会动）：先在本页点「① 框选视频里的小地图」，每个视频要框一次',
-    'video-edge': '框选的小地图大半在视频画面外，请重新「① 框选」',
+    'video-no-map': '视频里的小地图还没被识别（红箭头也不会动）：在本页「攻略里的小地图」选对视频布局，必要时「调整范围」',
+    'video-edge': '布局框住的小地图大半在视频画面外，请「调整范围」',
     'video-read': '读不到视频画面的像素',
     'main-drop': '内部转发失败，请把 data\\locate-debug.log 发给开发者',
     'no-capture': '截屏还没准备好'
@@ -670,25 +775,21 @@ function renderLocateState(s) {
 }
 
 function wireBearing() {
-  $('setBearing').addEventListener('change', async (e) => {
-    const on = e.target.checked;
+  $('setBearing').addEventListener('change', async (event) => {
+    const on = event.target.checked;
     state.boot.settings.bearing = await window.api.overlayEnable(on);
-
-    // 关掉箭头时主进程会强制退出放置模式，按钮得跟着复位
-    if (!on) {
-      await syncPlaceButton();
-      return;
-    }
-    if (!state.boot.settings.bearing.calibrated) {
-      toast('还没标定过，现在把浮窗叫起来框一次');
-      window.api.action('calib');
-    } else {
-      toast('方位箭头已开启');
-    }
+    if (on) toast(`已开启方位箭头 · ${currentLayout().name}`);
     fillSettings(state.boot.settings);
     await syncPlaceButton();
   });
 
+  $('setBearingSize').addEventListener('input', (e) => {
+    const v = Number(e.target.value);
+    $('sizeVal').textContent = String(v);
+    window.api.overlayRadius(v);
+  });
+
+  // mod · 博主位置点 / 方向提示
   $('setLocate').addEventListener('change', (e) => {
     window.api.save({ bearing: { locate: e.target.checked } });
     if (e.target.checked && !state.boot.settings.bearing.enabled) toast('位置点要先打开「显示方位箭头」，并把红圈摆在你的小地图上', true);
@@ -711,25 +812,47 @@ function wireBearing() {
   });
   window.api.onTurnState((s) => renderTurnMove(s && s.editing));
 
-  $('setBearingSize').addEventListener('input', (e) => {
-    const v = Number(e.target.value);
-    $('sizeVal').textContent = String(v);
-    window.api.overlayRadius(v);
-  });
 
-  $('btnPickRoi').addEventListener('click', () => {
-    window.api.action('calib');
-    toast('在浮窗里拖金色圆环套住小地图，滚轮调大小');
+  $('bearingLayout').addEventListener('change', (event) => {
+    $('layoutNameForm').hidden = true;
+    changeLayout({ op: 'select', id: event.target.value });
   });
-
-  // ③ 自动定心：用户主动点，跑一次、算准就停；结果由主进程写进这个视频的标定
-  $('btnAutoCenter').addEventListener('click', () => {
-    if (!state.boot.settings.bearing.enabled) {
-      toast('先打开「显示方位箭头」', true);
-      return;
+  $('btnLayoutDefault').addEventListener('click', () => {
+    changeLayout({ op: 'default', id: currentLayout().id }, '下次启动会使用此布局');
+  });
+  $('btnNewLayout').addEventListener('click', () => showLayoutNameForm('create'));
+  $('btnRenameLayout').addEventListener('click', () => showLayoutNameForm('rename'));
+  $('btnCancelLayoutName').addEventListener('click', () => { $('layoutNameForm').hidden = true; });
+  $('layoutNameForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const name = $('layoutName').value.trim().replace(/\s+/g, ' ');
+    if (!name) return toast(LAYOUT_FAIL.name, true);
+    const op = form.dataset.mode;
+    const id = form.dataset.id;
+    if (state.boot.settings.bearing.layouts.some((layout) =>
+      (op !== 'rename' || layout.id !== id) && layout.name.toLowerCase() === name.toLowerCase()
+    )) return toast(LAYOUT_FAIL.duplicate, true);
+    const ok = op === 'rename'
+      ? await changeLayout({ op, id, name }, '已保存布局名称')
+      : await startLayoutCalibration({ op: 'create', name });
+    if (ok) form.hidden = true;
+  });
+  $('btnDeleteLayout').addEventListener('click', () => {
+    const layout = currentLayout();
+    if (layout && window.confirm(`删除布局「${layout.name}」？`)) {
+      changeLayout({ op: 'remove', id: layout.id }, '已删除布局');
     }
-    window.api.action('autocenter');
-    toast('开始自动定心：保持视频播放，角色走动 / 转身更容易成功（5~20 秒）', 6000);
+  });
+  $('btnPickRoi').addEventListener('click', () => {
+    const layout = currentLayout();
+    if (layout) startLayoutCalibration({ op: 'calibrate', id: layout.id });
+  });
+
+  $('btnAutoCenter').addEventListener('click', async () => {
+    if (!state.boot.settings.bearing.enabled) return toast(AUTO_CENTER_FAIL.disabled, true);
+    if (!(await window.api.action('autocenter'))) toast(AUTO_CENTER_FAIL['no-video'], true);
+    else toast('正在对准：请保持视频播放，有转向的画面更容易成功');
   });
 
   $('btnPlace').addEventListener('click', async () => {
@@ -759,30 +882,32 @@ function wireBearing() {
     toast(`导出目录：${dir}`);
   });
 
-  $('btnClearRoi').addEventListener('click', async () => {
-    // 必须带上 videoId：主进程要靠它删掉 roiBy 里的专属记录，
-    // 否则取区域时优先读 roiBy，清了等于没清，重载视频又回来。
-    const videoId = state.video && state.video.id ? state.video.id : '';
-    await window.api.save({ bearing: { rois: [], calibrated: false, videoId } });
-    state.boot.settings.bearing.rois = [];
-    state.boot.settings.bearing.calibrated = false;
-    if (videoId && state.boot.settings.bearing.roiBy) {
-      delete state.boot.settings.bearing.roiBy[videoId];
-    }
-    fillSettings(state.boot.settings);
-    toast('已清除标定，点「① 框选」重新框一次');
-  });
 }
 
 /* --------------------------------------------------------------- 热键 */
 
 function wireHotkeys() {
+  $('setGamepadEnabled').addEventListener('change', async (event) => {
+    const input = event.currentTarget;
+    try {
+      await window.api.save({ gamepadEnabled: input.checked });
+    } catch {
+      input.checked = state.boot.settings.gamepad?.enabled !== false;
+      toast('手柄开关未保存，请重试', true);
+    }
+  });
   $('btnResetHk').addEventListener('click', async () => {
     const res = await window.api.resetHotkeys();
     state.boot.settings.hotkeys = res.hotkeys;
     state.boot.hookRunning = res.hookRunning;
     renderHotkeys();
     reportFailed(res.failed);
+  });
+
+  $('btnResetGp').addEventListener('click', async () => {
+    state.boot.settings.gamepad = await window.api.resetGamepad();
+    renderGamepad();
+    toast('手柄方位已恢复出厂映射');
   });
 }
 
@@ -800,6 +925,7 @@ function renderHotkeys() {
 
     const kbd = document.createElement('button');
     kbd.className = 'kbd';
+    kbd.setAttribute('aria-label', `${meta.label}，${prettify(hotkeys[meta.key])}，点击改键`);
     paintKeys(kbd, hotkeys[meta.key]);
     kbd.addEventListener('click', () => captureHotkey(kbd, meta.key));
 
@@ -809,6 +935,74 @@ function renderHotkeys() {
 
   renderHookState();
   renderPlaybackHints();
+}
+
+/**
+ * 手柄八方向的动作绑定表。可选项来自 app:boot 的白名单，圆盘不认的动作不会出现在这里；
+ * 「未绑定」是合法选择，圆盘上那一格显示「未绑定」，松杆什么都不做。
+ * 行名用映射表里的方位 key（n / ne / e…），和左边参考图扇区上的字是同一串。
+ */
+function renderGamepad() {
+  const list = $('gpList');
+  const map = (state.boot.settings.gamepad || {}).map || {};
+  const labelByKey = new Map(state.boot.hotkeys.map((meta) => [meta.key, meta.label]));
+  const options = [
+    { value: '', text: '未绑定' },
+    ...(state.boot.gamepadActions || []).map((key) => ({ value: key, text: labelByKey.get(key) || key }))
+  ];
+
+  list.textContent = '';
+  for (const dir of state.boot.gamepadDirs || []) {
+    const row = document.createElement('div');
+    row.className = 'hk-row';
+
+    const label = document.createElement('span');
+    label.className = 'gp-key';
+    label.textContent = dir.key;
+
+    const select = document.createElement('select');
+    select.className = 'sel';
+    select.title = `${dir.label}方向绑定的动作`;
+    select.setAttribute('aria-label', select.title);
+    for (const option of options) {
+      const item = document.createElement('option');
+      item.value = option.value;
+      item.textContent = option.text;
+      select.appendChild(item);
+    }
+    select.value = map[dir.key] || '';
+    select.addEventListener('change', async () => {
+      // 用主进程返回值重画：非法动作被白名单挡掉的结果也能立刻看得见
+      state.boot.settings.gamepad = await window.api.updateGamepad({ [dir.key]: select.value });
+      renderGamepad();
+    });
+
+    row.append(label, select);
+    list.appendChild(row);
+  }
+}
+
+/** 参考图边长（CSS 像素）。写在 JS 里：非活动的标签页是 display:none，从样式上量不到尺寸 */
+const GP_DISC_SIZE = 232;
+
+/**
+ * 卡片左边那张圆盘参考图。画法用的是浮窗同一份 disc-draw.js，不传 labels 时扇区
+ * 就退回方位 key，于是图上标的 n / ne / e 和右边行名一一对上。
+ */
+function paintGamepadDisc() {
+  const canvas = $('gpDisc');
+  const dpr = window.devicePixelRatio || 1;
+  canvas.style.width = `${GP_DISC_SIZE}px`;
+  canvas.style.height = `${GP_DISC_SIZE}px`;
+  canvas.width = Math.round(GP_DISC_SIZE * dpr);
+  canvas.height = Math.round(GP_DISC_SIZE * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  window.GdiscDraw.drawDisc(ctx, {
+    width: GP_DISC_SIZE,
+    height: GP_DISC_SIZE,
+    hint: '按住左摇杆'
+  });
 }
 
 /**
@@ -884,7 +1078,7 @@ function renderElevateState() {
   const text = $('elevBannerText');
   if (text) {
     text.textContent =
-      '未以管理员身份运行：原神等以管理员权限启动的程序在前台时，全局快捷键（含单键与组合键）收不到，这是 Windows 的 UIPI 限制。点右侧按钮重启即可，当前配置不会丢。';
+      '当前未以管理员身份运行，在游戏内使用全局快捷键可能不生效。';
   }
 
   const btn = $('btnElevate');
@@ -1051,18 +1245,17 @@ function prettify(acc) {
 /* ---------------------------------------------------------------- 账号 */
 
 function applyNav(nav) {
-  const el = $('accountLine');
-  // 前面的小圆点：登录后变绿（样式在 console.css 的 .account.on）
-  el.classList.toggle('on', !!(nav && nav.loggedIn));
-  if (!nav) {
-    el.textContent = '登录状态未知';
-    return;
-  }
-  if (nav.loggedIn) {
-    el.innerHTML = `已登录 <b>${escapeHtml(nav.uname || '')}</b>${nav.vip ? '（大会员）' : ''}`;
+  const button = $('btnLogin');
+  const label = $('accountLine');
+  button.classList.toggle('on', !!nav?.loggedIn);
+  if (nav?.loggedIn) {
+    label.textContent = nav.uname || 'B 站已登录';
+    button.title = `已登录 ${nav.uname || 'B 站'}${nav.vip ? '（大会员）' : ''} · 点击登录或切换账号`;
   } else {
-    el.textContent = '未登录 · 只能看预览和标清';
+    label.textContent = '登录 B 站';
+    button.title = nav?.ok === false ? '暂未能确认登录状态，点击打开登录窗口' : '登录 B 站以观看完整视频和高清画质';
   }
+  button.setAttribute('aria-label', nav?.loggedIn ? `切换 B 站账号，当前为${nav.uname || '已登录账号'}` : '登录 B 站');
 }
 
 /* ---------------------------------------------------------------- 杂项 */

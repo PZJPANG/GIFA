@@ -5,22 +5,25 @@ A modified version of **原神跟跑助手 / GI-Follow-Assist (GIFA)** by FinalL
 
 This repository is a fork of upstream. Branches:
 
-- **`mod`** (default) — the mod: upstream `v0.2.5` plus the commits below it. `git diff v0.2.5 mod` shows exactly what changed.
+- **`mod`** (default) — the mod: upstream GIFA (currently `v0.2.9`) plus the mod's commits. `git diff upstream/main mod` shows exactly what the mod changes.
 - **`main`** — an untouched copy of upstream `main`, kept in sync with GitHub's *Sync fork* button.
 
 Upstream changes are brought into `mod` by merging `main` (or individual upstream commits) into it.
+Mod builds carry a `-mod.N` version suffix, which switches off upstream's in-app updater (it would replace the mod
+with the official build); its "open releases" button points at this fork instead.
 This README lives in `.github/` so it doesn't clash with upstream's own `README.md`, which still describes the original app.
 
 ## What this mod adds
 
 | Feature | Where | Hotkey |
 |---|---|---|
-| **In-game subtitles** — the video's CC / AI subtitles in a separate transparent, click-through, always-on-top window; drag / resize / wheel-zoom in adjust mode; position, size, font and background remembered | Launcher → 浮窗 → 游戏内字幕 | Alt+C show/hide · Alt+V adjust/lock |
+| **In-game subtitles** — the video's CC / AI subtitles in a separate transparent, click-through, always-on-top window; drag / resize / wheel-zoom in adjust mode; position, size, font and background remembered | Launcher → 浮窗设置 → 游戏内字幕 | Alt+C show/hide · Alt+V adjust/lock |
 | **Subtitle sources** — tracks are captured inside the logged-in Bilibili page (player's own `player/v2` responses, the newer protobuf `x/v2/subtitle/web/view` endpoint, or an active request with page cookies); main-process WBI-signed API as fallback; **live mode** mirrors the player's own on-screen CC line when no downloadable track exists | `src/webview-preload.js`, `src/subtitle-source.js` | |
-| **Auto-pause on 「过完剧情」** — when a subtitle line containing a keyword finishes, the video pauses; configurable keywords (`*` = up to 6 chars in between, punctuation ignored) | Launcher → 浮窗 → 游戏内字幕 | resume with 播放/暂停 (Alt+Space) |
-| **Full-screen danmaku** — Bilibili-style scrolling / top / bottom comments over the whole primary screen, synced to the video clock, collision-free lanes, click-through; **skips the minimap area** (follows the 方位标定 ring position) | Launcher → 浮窗 → 全屏弹幕 | Alt+D |
-
-| **Uploader position dot** — matches the video's minimap against *your* in-game minimap and draws a gold dot (with a dashed line from you) where the uploader stands; only appears while you're near their route | Launcher → 方位标定 → 显示博主的位置点 (needs the direction arrow on and the red ring placed on your minimap) | |
+| **Auto-pause on 「过完剧情」** — when a subtitle line containing a keyword finishes, the video pauses; configurable keywords (`*` = up to 6 chars in between, punctuation ignored) | Launcher → 浮窗设置 → 游戏内字幕 | resume with 播放/暂停 (Alt+Space) |
+| **Full-screen danmaku** — Bilibili-style scrolling / top / bottom comments over the whole primary screen, synced to the video clock, collision-free lanes, click-through; **skips the minimap area** (follows the 方位标定 ring position) | Launcher → 浮窗设置 → 全屏弹幕 | Alt+D |
+| **Uploader position dot** — matches the video's minimap against *your* in-game minimap and draws a gold dot (with a dashed line from you) where the uploader stands; only appears while you're near their route | Launcher → 方位标定 → 游戏里的标记 → 显示博主的位置点 (needs the direction arrow on, the right 视频布局 selected, and the marker placed on your minimap) | |
+| **Last position** — when the uploader's minimap disappears (quest, cutscene, pause), a hollow ring keeps marking where they were last seen, tracking your own movement, until you get there | automatic with the position dot | |
+| **Direction hints** — a navigation-style card pops up when the uploader *says* 往左 / 往右 / 掉头 in the subtitles | Launcher → 方位标定 → 游戏里的标记 → 方向提示 | |
 
 ### How the position dot works
 
@@ -50,7 +53,9 @@ Modified: `src/main.js`, `src/preload.js`, `src/webview-preload.js`, `src/render
 ## Install into an existing GIFA (zip / portable build)
 
 GIFA ships as Electron with the app in `resources\app.asar`. This repo is patched into that archive
-(Electron's asar-integrity fuse is off in GIFA 0.2.5, so a patched archive loads normally).
+(Electron's asar-integrity fuse is off in GIFA 0.2.5–0.2.9, so a patched archive loads normally).
+Patch the official package of the **same upstream version** as `main`: 0.2.9 also ships helper programs in
+`resources\` (gamepad poller, updater) that the source alone doesn't build.
 
 1. Quit GIFA completely (close the launcher).
 2. Run:
@@ -68,7 +73,12 @@ No Node.js install is needed: the scripts run on GIFA.exe's bundled Node (`ELECT
 $env:ELECTRON_RUN_AS_NODE='1'; $env:__COMPAT_LAYER='RunAsInvoker'
 & "C:\path\to\GIFA\GIFA.exe" tests\test-subtitle.js
 & "C:\path\to\GIFA\GIFA.exe" tests\test-locate.js
+& "C:\path\to\GIFA\GIFA.exe" scripts\bearing-layouts-test.js   # upstream's scripts\*-test.js run the same way
 ```
+
+Upstream's own `scripts\*-test.js` copy single functions out of the sources into a sandbox. Keep mod hooks out of
+those functions where possible (own IPC blocks, `normalizeModSettings()`, the mod's `before-quit` handler); where a
+hook has to live inside one, the test's stand-in list gets a no-op entry marked `mod`.
 
 Covers: syntax of every source file, subtitle cue lookup / track choice, WBI signing (official test vector),
 protobuf track extraction, auto-pause keyword matching and "line just finished" detection,

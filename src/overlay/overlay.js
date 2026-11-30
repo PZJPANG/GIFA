@@ -21,9 +21,10 @@ let placing = false;
 
 /* 两路角度各有一套补间状态，互不干扰 */
 const tween = {
-  arrow: { target: null, shown: null, raf: 0 },
-  view: { target: null, shown: null, raf: 0, conf: 0, width: 0, at: 0 }
+  arrow: { target: null, shown: null },
+  view: { target: null, shown: null, conf: 0, width: 0, at: 0 }
 };
+let animationFrame = 0;
 
 // 视觉常量：与浮窗的深色主题保持同一套红
 const RED = '#ff2f2f';
@@ -58,20 +59,22 @@ function radius(w, h) {
  * 识别端已经做到「有新帧才算」，但 IPC 到这边是一跳一跳的。
  * 每帧追 45% 的差值，大约 3~4 帧收敛，视觉上是连续转动而不是硬切，代价 ~50ms。
  */
-function step(key) {
-  const t = tween[key];
-  t.raf = 0;
-  if (t.shown === null || t.target === null) return;
-
+function advance(t) {
+  if (t.shown === null || t.target === null) return false;
   const d = shortAngle(t.target, t.shown);
   if (Math.abs(d) < 0.25) {
     t.shown = t.target;
-    draw();
-    return;
+    return false;
   }
   t.shown = (t.shown + d * 0.45 + 360) % 360;
+  return true;
+}
+
+function step() {
+  const arrowMoving = advance(tween.arrow);
+  const viewMoving = advance(tween.view);
   draw();
-  t.raf = requestAnimationFrame(() => step(key));
+  animationFrame = arrowMoving || viewMoving ? requestAnimationFrame(step) : 0;
 }
 
 /**
@@ -86,7 +89,7 @@ function setTarget(key, deg) {
     draw();
     return;
   }
-  if (!t.raf) t.raf = requestAnimationFrame(() => step(key));
+  if (!animationFrame) animationFrame = requestAnimationFrame(step);
 }
 
 function hideArrow() {
@@ -326,6 +329,18 @@ function draw() {
  * 在用户机器上报 NotReadableError。主进程开启定位时给本程序所有浮窗打了「不参与截屏」标记，
  * 所以截到的只有游戏画面，不会把这个红圈自己拍进去。
  */
+/** 周期任务（mod）：用 setTimeout 自己续，和本文件其余计时方式一致 */
+function locateEvery(fn, ms) {
+  const loop = () => {
+    try {
+      fn();
+    } finally {
+      setTimeout(loop, ms);
+    }
+  };
+  setTimeout(loop, ms);
+}
+
 const locate = {
   enabled: false,
   worker: null,
@@ -579,7 +594,7 @@ async function onLocatePatch(msg) {
   }
 }
 
-setInterval(() => {
+locateEvery(() => {
   if (!locate.enabled && !locate.diag.patchesIn) return;
   window.overlayApi.locateDiag({
     ...locate.diag,
@@ -595,11 +610,11 @@ setInterval(() => {
   locate.diag = { patchesIn: 0, busy: 0, framesOut: 0, results: 0, lastMs: 0, maxMs: 0, error: '' };
 }, 2000);
 
-window.overlayApi.onLocatePatch((m) => {
+window.overlayApi.onLocatePatch?.((m) => {
   onLocatePatch(m);
 });
 
-window.overlayApi.onLocateConfig((c) => {
+window.overlayApi.onLocateConfig?.((c) => {
   if (!c) return;
   const was = locate.enabled;
   locate.enabled = !!c.enabled;
@@ -622,7 +637,7 @@ window.overlayApi.onLocateConfig((c) => {
 });
 
 // 一段时间没有新切片（视频暂停、过场、没小地图）：让点按时消失，别挂一个过期的点
-setInterval(() => {
+locateEvery(() => {
   if (!locate.enabled || !locate.worker || locate.busy || placing) return;
   const now = Date.now();
   const quiet = now - locate.lastPatchAt;
@@ -650,6 +665,17 @@ window.addEventListener('resize', resize);
 
 window.overlayApi.onBearing((payload) => {
   if (!payload) return;
+
+  if (payload.clear || payload.clearAngle) {
+    Object.assign(tween.arrow, { target: null, shown: null });
+    if (payload.clear) {
+      cancelAnimationFrame(animationFrame);
+      animationFrame = 0;
+      clearTimeout(viewExpireTimer);
+      Object.assign(tween.view, { target: null, shown: null, at: 0 });
+    }
+    draw();
+  }
 
   // 箭头：hold 表示这一帧的判据是「疑似反向」，保持原角度不动，不要跟着转
   if (!payload.hold && typeof payload.angle === 'number') {

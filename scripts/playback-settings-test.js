@@ -7,7 +7,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const { normalizeAccelerator, mergeHotkeys, prepareHotkeyUpdate } = require('../src/hotkey-config');
+const { DEFAULT_GAMEPAD, mergeGamepadSettings } = require('../src/gamepad-config');
 
+const { DEFAULT_BEARING_LAYOUTS, loadBearingLayouts } = require('../src/bearing-layouts');
 const projectRoot = path.resolve(__dirname, '..');
 const mainSource = fs.readFileSync(path.join(projectRoot, 'src', 'main.js'), 'utf8');
 const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gifa-playback-settings-'));
@@ -124,6 +126,7 @@ function createHarness(options = {}) {
     normalizeAccelerator,
     mergeHotkeys,
     prepareHotkeyUpdate,
+    mergeGamepadSettings,
     app: {
       getPath(kind) {
         assert.equal(kind, 'userData');
@@ -146,10 +149,15 @@ function createHarness(options = {}) {
     },
     broadcast: (channel, payload) => broadcasts.push({ channel, payload: plain(payload) }),
     globalShortcut: { unregisterAll() {} },
-    hookHotkeys: { apply() {}, cancelHeld: () => { heldCancellations += 1; } }
+    hookHotkeys: { apply() {}, cancelHeld: () => { heldCancellations += 1; } },
+    resetGamepadSession() {},
+    stopGamepadPoller() {},
+    DEFAULT_GAMEPAD,
+    DEFAULT_BEARING_LAYOUTS,
+    loadBearingLayouts
   });
   const declarations = [
-    ...['DEFAULT_HOTKEYS', 'HOLD_PLAYBACK_RATES', 'LEGACY_SEED_ROIS', 'DEFAULT_SETTINGS'].map((name) => extractConstant(mainSource, name)),
+    ...['DEFAULT_HOTKEYS', 'HOLD_PLAYBACK_RATES', 'DEFAULT_SETTINGS'].map((name) => extractConstant(mainSource, name)),
     'let settings = structuredClone(DEFAULT_SETTINGS);',
     'let saveTimer = null;',
     'let win = null;',
@@ -157,11 +165,14 @@ function createHarness(options = {}) {
     'let playbackToken = 0;',
     'let playbackGate = 0;',
     'let holdSpeedActive = false;',
+    'const holdSpeedSources = new Set();',
     'let immersion = false;',
+    'let immersionAspect = 0;',
+    'let immersionSession = 1;',
     'let hoverFaded = false;',
     'let hoverTimer = null;',
     ...[
-      'dropLegacySeeds', 'noteWatched', 'playbackSettings', 'updatePlaybackSettings',
+      'noteWatched', 'playbackSettings', 'updatePlaybackSettings',
       'settingsFile', 'loadSettings', 'flushSettings', 'persist', 'isPlaybackGuest',
       'isPlaybackMessage', 'playbackState', 'guestPlaybackSettings', 'floatState', 'notifyFloatState',
       'publishPlaybackSettings', 'showNotice', 'setHoldSpeed', 'cancelTemporarySpeed',
@@ -423,18 +434,28 @@ try {
     assertPreferences(harness, { volume: 19, muted: true, playbackRate: 1.25 });
   });
 
-  check('附加 guest 立即原生静音，只有跨文档主框架导航重新关声音', () => {
+  check('附加 guest 立即原生静音，取消导航和迟到的提交事件都不影响已经播放的声音', () => {
     const harness = createHarness();
+    harness.registerIpc();
     const { guest } = attachGuest(harness);
     assert.equal(harness.getGuest(), guest);
     assert.deepEqual(guest.audioChanges, [true]);
+    harness.send('player:settings', guest);
+    harness.send('player:ready', guest);
     guest.audioChanges.length = 0;
-    guest.emit('did-start-navigation', { isMainFrame: false, isSameDocument: false });
-    guest.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true });
-    assert.deepEqual(guest.audioChanges, []);
-    guest.setAudioMuted(false);
+
     guest.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false });
+    guest.emit('did-fail-provisional-load', {}, -3, 'ERR_ABORTED', 'https://example.test/', true);
+    assert.deepEqual(guest.audioChanges, []);
+    assert.equal(guest.audioMuted, false);
+
+    guest.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false });
+    harness.send('player:settings', guest);
     assert.equal(guest.audioMuted, true);
+    harness.send('player:ready', guest);
+    guest.emit('did-navigate', {}, 'https://example.test/video?p=3', 200, 'OK');
+    assert.deepEqual(guest.audioChanges, [true, false]);
+    assert.equal(guest.audioMuted, false);
   });
 
   check('guest 授权要求当前活窗口、当前 guest 与宿主同时匹配', () => {
@@ -630,8 +651,8 @@ try {
     harness.send('player:changed', guest, { playbackRate: 2.25 });
     assertPreferences(harness, { volume: 47, muted: true, playbackRate: 2.25 });
     harness.send('player:ready', guest);
-    guest.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false });
-    assert.equal(guest.audioMuted, true);
+    guest.emit('did-navigate', {}, 'https://example.test/video?p=2', 200, 'OK');
+    assert.equal(guest.audioMuted, false);
     const event = harness.send('player:settings', guest);
     assertBootstrap(event, { volume: 47, muted: true, playbackRate: 2.25 });
     assert.equal(guest.audioMuted, true);
@@ -757,7 +778,7 @@ try {
     harness.setImmersion(true);
     assert.deepEqual(plain(harness.floatState()), { running: true, immersion: true, hoverFaded: false });
     assertBootstrap(harness.send('player:settings', guest), {
-      volume: 100, muted: false, playbackRate: 1.25, temporaryPlaybackRate: 3, videoOnly: true
+      volume: 100, muted: false, playbackRate: 1.25, temporaryPlaybackRate: 3, videoOnly: true, immersionSession: 1
     });
     harness.quit();
     assert.equal(harness.heldCancellations(), 1);

@@ -29,6 +29,7 @@
         <div class="brand"><span class="dot"></span><span class="name">跟跑助手</span></div>
         <div class="vtitle" id="videoTitle"></div>
         <div class="tools">
+          <select id="layoutSelect" class="sel layout-sel hidden" aria-label="视频小地图布局" title="视频小地图布局"></select>
           <select id="partSelect" class="sel hidden" title="分 P"></select>
           <button id="btnLink" class="tb" title="换视频（粘贴链接）"><svg class="ico"><use href="#f-link"></use></svg></button>
           <button id="btnSettings" class="tb" title="打开启动器（全部设置）"><svg class="ico"><use href="#f-gear"></use></svg></button>
@@ -46,8 +47,12 @@
       <main id="stage">
         <div id="placeholder">
           <div class="ph-icon"><svg class="ico"><use href="#f-video"></use></svg></div>
-          <p>粘贴一个 B 站攻略视频链接</p>
-          <span>支持 BV 号、av 号、b23.tv 短链、带分 P 的链接</span>
+          <p aria-live="polite">粘贴一个 B 站攻略视频链接</p>
+          <span id="placeholderHint">支持 BV 号、av 号、b23.tv 短链、带分 P 的链接</span>
+          <div id="loadActions" hidden>
+            <button id="btnRetry" class="primary" type="button">重试</button>
+            <button id="btnBrowser" class="ghost" type="button" hidden>在浏览器打开</button>
+          </div>
         </div>
 
         <div id="calib" class="hidden">
@@ -55,7 +60,7 @@
             <span class="calib-tag">小地图圆心</span>
           </div>
           <div class="calib-bar">
-            <span id="calibHint">拖动对准小地图圆心（大致即可，偏了可回启动器点「③ 自动定心」）</span>
+            <span id="calibHint">把圆环大致套住视频里的小地图，滚轮调大小</span>
             <span id="calibSize">—</span>
             <button id="calibCancel" class="ghost">取消</button>
             <button id="calibOk" class="primary">完成</button>

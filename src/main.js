@@ -5,12 +5,15 @@
  * 职责：无边框置顶窗口、全局快捷键、B 站视频解析、设置持久化
  */
 
-const { app, BrowserWindow, globalShortcut, ipcMain, powerMonitor, powerSaveBlocker, screen, session, shell } = require('electron');
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, powerMonitor, powerSaveBlocker, screen, session, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFile, execFileSync, spawn } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
+const { createUpdateController, installExitHook, resolveUpdater } = require('./update-controller');
+const { githubClient, RELEASES_PAGE } = require('./update-github');
 const hookHotkeys = require('./hook-hotkeys');
+const gamepad = require('./gamepad');
 const { mergeHotkeys, prepareHotkeyUpdate } = require('./hotkey-config');
 const {
   createSubtitleSource,
@@ -24,6 +27,9 @@ const {
 } = require('./subtitle-source');
 const { createScreenGrabber } = require('./screen-grab');
 const { parseDirection, crossedDirectionCue } = require('./direction-hints');
+const { DEFAULT_GAMEPAD, GAMEPAD_ACTION_ALLOWLIST, L3_BUTTON_INDEX, mergeGamepadSettings, createChordState, stepChord, isHoldAction } = require('./gamepad-config');
+const sandboxFallback = require('./sandbox-fallback');
+const { DEFAULT_BEARING_LAYOUTS, loadBearingLayouts, activeBearingLayout, applyBearingLayout } = require('./bearing-layouts');
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -332,6 +338,11 @@ app.setPath('userData', USER_DATA_DIR);
 app.setPath('sessionData', USER_DATA_DIR);
 /* [DATA-DIR-END] ---------------------------------------------------------- */
 
+// 管理员权限下，部分 Windows 起不了 Chromium 沙箱子进程：GPU 进程连续 launch-failed，
+// 约一秒后主进程被 Chromium 主动结束，用户只看到「双击没反应」。这里在第一个子进程
+// 创建之前接管：记录启动诊断日志，失败时自动改用兼容模式重启。详见 sandbox-fallback.js。
+const sandboxGuard = sandboxFallback.install({ app, dialog, dataDir: USER_DATA_DIR, beforeExit: stopGamepadPoller });
+
 
 // 支持 `npm start -- --open BV1xx411c7mD`：从命令行/快捷方式直接带视频启动
 function argValue(flag) {
@@ -351,6 +362,7 @@ function biliSession() {
 /** 用该分区的 Cookie 发请求，避开 B 站风控，并且能读到登录态 */
 function biliFetch(url, extraHeaders) {
   return biliSession().fetch(url, {
+    signal: AbortSignal.timeout(8000),
     headers: {
       'User-Agent': UA,
       Referer: 'https://www.bilibili.com/',
@@ -381,57 +393,38 @@ const PLAYBACK_RATES = [1, 1.25, 1.5, 2];
 const HOLD_PLAYBACK_RATES = [1.25, 1.5, 2, 2.5, 3];
 
 const HOTKEY_META = [
-  { key: 'togglePlay', label: '播放 / 暂停' },
-  { key: 'seekBack', label: '后退 5 秒' },
-  { key: 'seekFwd', label: '前进 5 秒' },
-  { key: 'prevPart', label: '上一分 P' },
-  { key: 'nextPart', label: '下一分 P' },
-  { key: 'toggleVisible', label: '隐藏 / 显示浮窗' },
-  { key: 'togglePass', label: '鼠标穿透 开 / 关' },
-  { key: 'toggleOpacity', label: '半透明 开 / 关' },
-  { key: 'toggleImmersion', label: '纯视频沉浸 开 / 关' },
-  { key: 'cycleSpeed', label: '循环倍速 1 / 1.25 / 1.5 / 2' },
-  { key: 'holdSpeed', label: '长按临时加速（松开恢复）', hold: true },
-  { key: 'toggleSubtitle', label: '游戏内字幕 显示 / 隐藏' },
-  { key: 'moveSubtitle', label: '字幕 调整位置 / 锁定' },
-  { key: 'toggleDanmaku', label: '全屏弹幕 显示 / 隐藏' }
+  // short 是给手柄圆盘扇区用的窄标签，启动器列表仍用 label
+  { key: 'togglePlay', label: '播放 / 暂停', short: '暂停' },
+  { key: 'seekBack', label: '后退 5 秒', short: '后退' },
+  { key: 'seekFwd', label: '前进 5 秒', short: '前进' },
+  { key: 'prevPart', label: '上一分 P', short: '上一P' },
+  { key: 'nextPart', label: '下一分 P', short: '下一P' },
+  { key: 'toggleVisible', label: '隐藏 / 显示浮窗', short: '显隐' },
+  { key: 'togglePass', label: '鼠标穿透 开 / 关', short: '穿透' },
+  { key: 'toggleOpacity', label: '半透明 开 / 关', short: '透明' },
+  { key: 'toggleImmersion', label: '纯视频沉浸 开 / 关', short: '沉浸' },
+  { key: 'cycleSpeed', label: '循环倍速 1 / 1.25 / 1.5 / 2', short: '倍速' },
+  { key: 'holdSpeed', label: '长按临时加速（松开恢复）', short: '加速', hold: true },
+  { key: 'toggleSubtitle', label: '游戏内字幕 显示 / 隐藏', short: '字幕' },
+  { key: 'moveSubtitle', label: '字幕 调整位置 / 锁定', short: '移字幕' },
+  { key: 'toggleDanmaku', label: '全屏弹幕 显示 / 隐藏', short: '弹幕' }
 ];
 
 /**
- * 出厂预置的识别区域 —— 只用来定「第一次框选时金色圆环的起始位置」，不写进 rois。
- *
- * 这里踩过一个坑：早先把两个猜的坐标直接塞进 DEFAULT_SETTINGS.bearing.rois，
- * 而保存逻辑是「位置接近就替换、否则追加」。用户框一次，猜错的那条留在列表里，
- * 面板上就显示「已标定 2 处」，其中一处压根没对准小地图 —— 这就是
- * 「框选一次出两次标定」的根因。现在出厂列表为空，下面这个值只影响圆环初值。
- *
- * 数值来自实测对准的原生迷你地图 / 博主放大贴片布局。
+ * 启动器「手柄快捷键」的八个方位行，显示顺序按罗盘从北顺时针。
+ * key 必须是 gamepad-config.js 的 DIRECTION_NAMES 之一 —— 行名和圆盘参考图扇区上的字
+ * 都用它；label 只留给下拉框的悬停说明。
  */
-const SEED_ROI = { cx: 0.1434, cy: 0.2481, r: 0.1542 };
-
-/** 0.2.3 及更早版本写进出厂列表的猜测值，装载设置时精确剔除（容差 1e-4，不会误伤真实标定） */
-const LEGACY_SEED_ROIS = [
-  { cx: 0.0875, cy: 0.122, r: 0.046 },
-  { cx: 0.148, cy: 0.222, r: 0.163 }
+const GAMEPAD_DIR_UI = [
+  { key: 'n', label: '北' },
+  { key: 'ne', label: '东北' },
+  { key: 'e', label: '东' },
+  { key: 'se', label: '东南' },
+  { key: 's', label: '南' },
+  { key: 'sw', label: '西南' },
+  { key: 'w', label: '西' },
+  { key: 'nw', label: '西北' }
 ];
-
-/** 剔除历史遗留的出厂猜测值；顺手丢掉结构不合法的条目 */
-function dropLegacySeeds(list) {
-  if (!Array.isArray(list)) return [];
-  return list.filter(
-    (r) =>
-      r &&
-      Number.isFinite(r.cx) &&
-      Number.isFinite(r.cy) &&
-      Number.isFinite(r.r) &&
-      !LEGACY_SEED_ROIS.some(
-        (s) =>
-          Math.abs(s.cx - r.cx) < 1e-4 &&
-          Math.abs(s.cy - r.cy) < 1e-4 &&
-          Math.abs(s.r - r.r) < 1e-4
-      )
-  );
-}
 
 const DEFAULT_SETTINGS = {
   // 内容区 896×504 正好 16:9，加上标题栏 30 + 控制条 34 = 604
@@ -451,6 +444,7 @@ const DEFAULT_SETTINGS = {
   // 「上次看到」：光有 lastText/lastPart 不够 —— 用户记不住的是「哪个视频、第几 P」，
   // 长链接/BV 号看不出片名，所以额外存标题、视频 id、分 P 总数和最后观看时间。
   lastTitle: '',
+  lastCover: '',
   lastVideoId: '',
   lastPageCount: 0,
   lastWatchedAt: 0,
@@ -458,20 +452,8 @@ const DEFAULT_SETTINGS = {
   resumeOnLaunch: true,
   hotkeys: { ...DEFAULT_HOTKEYS },
   bearing: {
+    ...DEFAULT_BEARING_LAYOUTS,
     enabled: false,
-    /**
-     * 识别区域列表：{ cx, cy, r }，cx/cy 按画面宽高归一、r 按画面宽度归一。
-     * 一个视频里布局会变（原生迷你地图 / 剪辑放大的地图贴片），所以要存多块。
-     *
-     * 出厂**必须为空**：预置猜测值会被算成「已经标定过」，用户框一次就变两处。
-     * 圆环初值走 SEED_ROI，未标定时界面也会主动引导去框一次。
-     */
-    rois: [],
-    // 用户是否在画面上真正框过一次；没框过就先引导标定，不拿默认值硬猜
-    calibrated: false,
-    // 按视频记住标定结果
-    roiBy: {},
-    // 叠加层：圆环半径（屏幕像素）与圆心屏幕坐标
     radius: 110,
     x: null,
     y: null,
@@ -495,7 +477,8 @@ const DEFAULT_SETTINGS = {
   // 字幕里说到「过完剧情」之类的话，这句说完就自动暂停视频，等玩家自己把剧情过完
   autoPause: {
     enabled: true,
-    keywords: DEFAULT_PAUSE_KEYWORDS.slice()
+    // 空 = 用默认关键词（loadSettings 里补上 DEFAULT_PAUSE_KEYWORDS）
+    keywords: []
   },
   // 全屏弹幕：透明穿透层盖满主屏，跟着视频时间轴滚
   danmaku: {
@@ -511,7 +494,9 @@ const DEFAULT_SETTINGS = {
     enabled: true,
     x: null,
     y: null
-  }
+  },
+  // 手柄：L3 按住弹八方向圆盘，右摇杆选动作。结构与出厂值都在 gamepad-config.js
+  gamepad: DEFAULT_GAMEPAD
 };
 
 /**
@@ -532,6 +517,7 @@ function noteWatched(s, info) {
   if (Number.isFinite(p) && p > 0) s.lastPart = Math.floor(p);
   if (info.id) s.lastVideoId = String(info.id);
   if (info.title !== undefined) s.lastTitle = String(info.title || '');
+  if (info.cover !== undefined) s.lastCover = typeof info.cover === 'string' ? info.cover : '';
   if (info.pageCount !== undefined) {
     const n = Number(info.pageCount);
     s.lastPageCount = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
@@ -578,7 +564,12 @@ let saveTimer = null;
 let typingInField = false;
 let capturingHotkey = false;
 let holdSpeedActive = false;
+const holdSpeedSources = new Set();
 let immersion = false;
+let immersionSession = 0;
+let immersionBounds = null;
+let immersionAspect = 0;
+let restoredImmersionBounds = null;
 let hoverFaded = false;
 let hoverTimer = null;
 let hoverCandidate = false;
@@ -590,25 +581,25 @@ function settingsFile() {
   return path.join(app.getPath('userData'), 'settings.json');
 }
 
+/**
+ * mod · 读完设置之后的修改版专属整理（单独成函数，不塞进 loadSettings，免得上游的测试替身缺这些依赖）：
+ *   · 上一 / 下一分 P 还是旧默认的 Alt+↑ / Alt+↓（容易误按）就换成新默认；用户自己改过的不动；
+ *   · 自动暂停关键词规范化，空了就用默认。
+ */
+function normalizeModSettings() {
+  const hk = settings.hotkeys || {};
+  if (hk.prevPart === 'Alt+Up') hk.prevPart = DEFAULT_HOTKEYS.prevPart;
+  if (hk.nextPart === 'Alt+Down') hk.nextPart = DEFAULT_HOTKEYS.nextPart;
+  const ap = settings.autoPause || (settings.autoPause = {});
+  ap.enabled = ap.enabled !== false;
+  const words = Array.isArray(ap.keywords) ? parseKeywordText(ap.keywords.join(',')) : [];
+  ap.keywords = words.length ? words : DEFAULT_PAUSE_KEYWORDS.slice();
+}
+
 function loadSettings() {
   try {
     const raw = JSON.parse(fs.readFileSync(settingsFile(), 'utf8'));
     const rawBearing = raw.bearing || {};
-
-    // 迁移：上一 / 下一分 P 还是旧默认的 Alt+↑ / Alt+↓（容易误按）就换成新默认；用户自己改过的不动
-    if (raw.hotkeys) {
-      if (raw.hotkeys.prevPart === 'Alt+Up') raw.hotkeys.prevPart = DEFAULT_HOTKEYS.prevPart;
-      if (raw.hotkeys.nextPart === 'Alt+Down') raw.hotkeys.nextPart = DEFAULT_HOTKEYS.nextPart;
-    }
-
-    // 迁移：剔除 0.2.3 及更早版本写进出厂列表的猜测区域。
-    // 那两条会被当成「已标定」，用户框一次就变成两处标定，先清干净再谈别的。
-    const rois = dropLegacySeeds(rawBearing.rois);
-    const roiBy = {};
-    for (const [id, list] of Object.entries(rawBearing.roiBy || {})) {
-      const kept = dropLegacySeeds(list);
-      if (kept.length) roiBy[id] = kept;
-    }
 
     settings = {
       ...structuredClone(DEFAULT_SETTINGS),
@@ -619,23 +610,21 @@ function loadSettings() {
       bounds: { ...DEFAULT_SETTINGS.bounds, ...(raw.bounds || {}) },
       hotkeys: mergeHotkeys(DEFAULT_HOTKEYS, raw.hotkeys),
       bearing: {
-        ...DEFAULT_SETTINGS.bearing,
-        ...rawBearing,
-        rois,
-        roiBy,
-        // 清完一条不剩，就别再标榜「已标定」，否则界面显示 0 处却不去引导框选
-        calibrated: !!rawBearing.calibrated && rois.length > 0
+        ...loadBearingLayouts(rawBearing, raw.lastVideoId),
+        enabled: !!rawBearing.enabled,
+        radius: Number.isFinite(rawBearing.radius) ? rawBearing.radius : DEFAULT_SETTINGS.bearing.radius,
+        x: Number.isFinite(rawBearing.x) ? rawBearing.x : null,
+        y: Number.isFinite(rawBearing.y) ? rawBearing.y : null,
+        // mod · 博主位置点：开关、按视频记住的缩放比例
+        locate: rawBearing.locate !== false,
+        locateScaleBy: rawBearing.locateScaleBy && typeof rawBearing.locateScaleBy === 'object' ? rawBearing.locateScaleBy : {}
       },
+      // mod · 游戏内字幕 / 自动暂停 / 全屏弹幕 / 方向提示
       subtitle: { ...DEFAULT_SETTINGS.subtitle, ...(raw.subtitle || {}) },
-      autoPause: {
-        enabled: !(raw.autoPause && raw.autoPause.enabled === false),
-        keywords:
-          raw.autoPause && Array.isArray(raw.autoPause.keywords)
-            ? parseKeywordText(raw.autoPause.keywords.join(','))
-            : DEFAULT_PAUSE_KEYWORDS.slice()
-      },
+      autoPause: { ...DEFAULT_SETTINGS.autoPause, ...(raw.autoPause || {}) },
       danmaku: { ...DEFAULT_SETTINGS.danmaku, ...(raw.danmaku || {}) },
-      turn: { ...DEFAULT_SETTINGS.turn, ...(raw.turn || {}) }
+      turn: { ...DEFAULT_SETTINGS.turn, ...(raw.turn || {}) },
+      gamepad: mergeGamepadSettings(DEFAULT_SETTINGS.gamepad, raw.gamepad)
     };
     // 已移除的 BetterGI 联动留下的旧设置，别再写回文件
     delete settings.bgi;
@@ -644,14 +633,31 @@ function loadSettings() {
   }
 }
 
-function flushSettings() {
+function flushSettings(atomic = false) {
   clearTimeout(saveTimer);
   saveTimer = null;
+  const file = settingsFile();
+  let temporaryDir;
   try {
-    fs.mkdirSync(path.dirname(settingsFile()), { recursive: true });
-    fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2), 'utf8');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const contents = JSON.stringify(settings, null, 2);
+    if (atomic) {
+      temporaryDir = fs.mkdtempSync(path.join(path.dirname(file), '.settings-'));
+      const temporary = path.join(temporaryDir, 'settings.json');
+      fs.writeFileSync(temporary, contents, { encoding: 'utf8', flag: 'wx', flush: true });
+      fs.renameSync(temporary, file);
+    } else {
+      fs.writeFileSync(file, contents, 'utf8');
+    }
+    return true;
   } catch (err) {
     console.error('[settings] 写入失败', err);
+    return false;
+  } finally {
+    if (temporaryDir) {
+      try { fs.unlinkSync(path.join(temporaryDir, 'settings.json')); } catch {}
+      try { fs.rmdirSync(temporaryDir); } catch {}
+    }
   }
 }
 
@@ -707,8 +713,10 @@ function cyclePlaybackRate() {
   return playbackRate;
 }
 
-function setHoldSpeed(on) {
-  const next = !!on && !!win && !win.isDestroyed();
+function setHoldSpeed(on, source = 'keyboard') {
+  if (on && win && !win.isDestroyed()) holdSpeedSources.add(source);
+  else holdSpeedSources.delete(source);
+  const next = holdSpeedSources.size > 0;
   if (next === holdSpeedActive) return;
   holdSpeedActive = next;
   publishPlaybackSettings();
@@ -716,19 +724,46 @@ function setHoldSpeed(on) {
 }
 
 function cancelTemporarySpeed() {
+  holdSpeedSources.clear();
+  resetGamepadSession();
   setHoldSpeed(false);
   hookHotkeys.cancelHeld();
 }
 
 function attachPlaybackGuest(guest) {
   playbackGuest = guest;
+  immersionAspect = 0;
+  // 首次附加立即静音。之后由新文档的同步 player:settings 再次静音，取消导航时保留原文档的声音。
   guest.setAudioMuted(true);
-  guest.on('did-start-navigation', (details) => {
-    if (details.isMainFrame && !details.isSameDocument) guest.setAudioMuted(true);
+  guest.on('render-process-gone', () => {
+    if (playbackGuest === guest) immersionAspect = 0;
   });
   guest.once('destroyed', () => {
-    if (playbackGuest === guest) playbackGuest = null;
+    if (playbackGuest === guest) {
+      playbackGuest = null;
+      immersionAspect = 0;
+    }
   });
+}
+
+function isPlaybackPage(value, requireVideoPath = true) {
+  if (typeof value !== 'string') return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.origin === 'https://www.bilibili.com' && !url.username && !url.password &&
+      (!requireVideoPath || /^\/video\/(?:BV[0-9A-Za-z]{10}|av\d+)\/?$/.test(url.pathname));
+  } catch {
+    return false;
+  }
+}
+
+function supportsPlaybackCompatibility() {
+  return process.platform === 'win32' && sandboxGuard.mode === 'normal';
+}
+
+function isPlaybackSandboxCrash(details) {
+  return (details.reason === 'crashed' || details.reason === 'abnormal-exit') &&
+    (details.exitCode >>> 0) === 0x80000003;
 }
 
 /* ------------------------------------------------------------------ 窗口 */
@@ -786,6 +821,7 @@ function createWindow() {
   if (win && !win.isDestroyed()) {
     win.showInactive();
     applyPin();
+    if (settings.bearing.enabled) showOverlay();
     return win;
   }
 
@@ -830,10 +866,44 @@ function createWindow() {
   // webview 里的 <video> 一旦走 HTML 全屏，它会铺满整个客户区并盖住我们自己的
   // 标题栏和设置按钮 —— 这是「视频全屏后找不到设置」的根因。直接禁掉，
   // 让 B 站播放器的全屏按钮改走窗口全屏（见 webview-preload 里的 requestFullscreen 改写）。
-  win.webContents.on('will-attach-webview', (_e, prefs) => {
-    prefs.disableHtmlFullscreen = true;
+  let compatibilityAvailable = false;
+  win.webContents.on('will-attach-webview', (event, prefs, params) => {
+    if (params.partition !== BILI_PARTITION || !isPlaybackPage(params.src)) {
+      event.preventDefault();
+      return;
+    }
+    Object.assign(prefs, {
+      preload: path.join(__dirname, 'webview-preload.js'),
+      disableHtmlFullscreen: true,
+      sandbox: !compatibilityAvailable || prefs.sandbox !== false,
+      nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
+      nodeIntegrationInWorker: false,
+      contextIsolation: true,
+      webSecurity: true,
+      webviewTag: false
+    });
   });
-  win.webContents.on('did-attach-webview', (_e, guest) => attachPlaybackGuest(guest));
+  win.webContents.on('did-attach-webview', (_event, guest) => {
+    attachPlaybackGuest(guest);
+    let navigated = false;
+    guest.setWindowOpenHandler(() => ({ action: 'deny' }));
+    guest.on('will-navigate', (event) => {
+      if (!isPlaybackPage(event.url, false)) event.preventDefault();
+    });
+    guest.on('will-redirect', (event) => {
+      if (event.isMainFrame && !isPlaybackPage(event.url, false)) event.preventDefault();
+    });
+    guest.once('did-navigate', () => { navigated = true; });
+    guest.on('render-process-gone', (_gone, details) => {
+      if (!isPlaybackGuest(guest) || details.reason === 'clean-exit') return;
+      if (!navigated && supportsPlaybackCompatibility() && isPlaybackSandboxCrash(details)) compatibilityAvailable = true;
+      sandboxGuard.log('bili-render-gone', JSON.stringify({ ...details, beforeNavigation: !navigated }));
+    });
+    guest.on('preload-error', () => {
+      if (isPlaybackGuest(guest)) sandboxGuard.log('bili-preload-error', '播放页访客脚本加载失败');
+    });
+  });
   win.webContents.on('render-process-gone', () => {
     cancelTemporarySpeed();
     if (win && !win.isDestroyed()) setImmersion(false);
@@ -847,9 +917,12 @@ function createWindow() {
   win.on('enter-full-screen', () => sendFullscreen(true));
   win.on('leave-full-screen', () => sendFullscreen(false));
 
-  win.once('ready-to-show', () => {
-    win.showInactive(); // 不抢游戏焦点
+  const videoWindow = win;
+  videoWindow.once('ready-to-show', () => {
+    if (win !== videoWindow || videoWindow.isDestroyed()) return;
+    videoWindow.showInactive(); // 不抢游戏焦点
     applyWindowPresentation();
+    if (settings.bearing.enabled) showOverlay();
     notifyFloatState();
   });
 
@@ -857,14 +930,17 @@ function createWindow() {
   win.on('blur', () => applyPin());
 
   const rememberBounds = () => {
-    if (!win || win.isDestroyed()) return;
+    if (!win || win.isDestroyed() || immersionBounds) return;
     const b = win.getBounds();
+    if (restoredImmersionBounds && sameWindowBounds(b, restoredImmersionBounds)) return;
+    restoredImmersionBounds = null;
     // 保留 aspect 标记：用户手动拉过之后就不该在下次启动时被强行改回 16:9
     settings.bounds = { ...settings.bounds, x: b.x, y: b.y, width: b.width, height: b.height, aspect: 2 };
     persist();
   };
   win.on('move', rememberBounds);
   win.on('resize', rememberBounds);
+  win.on('restore', syncImmersionBoundsAfterRestore);
 
   win.on('closed', () => {
     win = null;
@@ -872,7 +948,12 @@ function createWindow() {
     clearInterval(hoverTimer);
     hoverTimer = null;
     immersion = false;
+    immersionBounds = null;
+    immersionAspect = 0;
+    restoredImmersionBounds = null;
     hoverFaded = false;
+    overlayPlacing = false;
+    lastBearing = null;
     // 主窗关了，叠加层不能独自留下，否则 window-all-closed 不触发、进程退不掉
     if (overlayWin && !overlayWin.isDestroyed()) overlayWin.destroy();
     // 字幕跟着视频走：没有视频就没有时间轴，清掉，免得挂着一句停住的字幕
@@ -881,9 +962,6 @@ function createWindow() {
     notifyFloatState();
   });
 
-  // 关掉浮窗时叠加层（红圈）会被一起销毁；重新开浮窗（换视频）时要把它带回来，
-  // 否则方位箭头 / 博主位置点整个停掉（原版只在程序启动时创建一次）
-  if (settings.bearing.enabled) showOverlay();
 }
 
 /* ---------------------------------------------------------------- 启动器 */
@@ -939,6 +1017,63 @@ function syncHoverFade() {
   if (immersion && settings.hoverFadeEnabled) hoverTimer = setInterval(updateHoverFade, 60);
 }
 
+function sameWindowBounds(first, second) {
+  return first.x === second.x && first.y === second.y && first.width === second.width && first.height === second.height;
+}
+
+function fitImmersionPosition(start, size, fittedSize, workStart, workSize) {
+  const workEnd = workStart + workSize;
+  // Windows 的 DPI 换算可能让已贴边的窗口相差 1–2 个逻辑像素。
+  const atStart = Math.abs(start - workStart) <= 2;
+  const atEnd = Math.abs(start + size - workEnd) <= 2;
+  if (atStart && !atEnd) return workStart;
+  if (atEnd && !atStart) return workEnd - fittedSize;
+  // 普通位置或两侧都贴边时，沿这个轴居中。
+  const centered = start + Math.round((size - fittedSize) / 2);
+  return Math.max(workStart, Math.min(workEnd - fittedSize, centered));
+}
+
+function fitImmersionWindow() {
+  if (!immersion || !immersionBounds || !immersionAspect || !win || win.isDestroyed() || win.isFullScreen() || win.isMinimized()) return;
+  const original = immersionBounds;
+  const { workArea } = screen.getDisplayMatching(original);
+  const current = win.getBounds();
+  const content = win.getContentBounds();
+  const frameW = Math.max(0, current.width - content.width);
+  const frameH = Math.max(0, current.height - content.height);
+  const maxW = Math.max(1, Math.min(original.width, workArea.width) - frameW);
+  const maxH = Math.max(1, Math.min(original.height, workArea.height) - frameH);
+  const width = Math.max(1, Math.min(maxW, Math.round(maxH * immersionAspect))) + frameW;
+  const height = Math.max(1, Math.min(maxH, Math.round(maxW / immersionAspect))) + frameH;
+  const x = fitImmersionPosition(original.x, original.width, width, workArea.x, workArea.width);
+  const y = fitImmersionPosition(original.y, original.height, height, workArea.y, workArea.height);
+  const bounds = { x, y, width, height };
+  if (!sameWindowBounds(current, bounds)) win.setBounds(bounds);
+}
+
+function restoreImmersionWindow(bounds, correctRounding) {
+  if (win.isFullScreen() || sameWindowBounds(win.getBounds(), bounds)) return;
+  let requested = bounds;
+  win.setBounds(requested);
+  if (!correctRounding) return;
+  const keys = ['x', 'y', 'width', 'height'];
+  for (let retry = 0; retry < 2; retry += 1) {
+    const applied = win.getBounds();
+    if (sameWindowBounds(applied, bounds) || keys.some((key) => Math.abs(bounds[key] - applied[key]) > 2)) return;
+    requested = Object.fromEntries(keys.map((key) => [key, requested[key] + bounds[key] - applied[key]]));
+    if (requested.width <= 0 || requested.height <= 0) return;
+    win.setBounds(requested);
+  }
+}
+
+function syncImmersionBoundsAfterRestore() {
+  if (immersion) return fitImmersionWindow();
+  if (!immersionBounds || !win || win.isDestroyed() || win.isMinimized()) return;
+  restoreImmersionWindow(immersionBounds, true);
+  restoredImmersionBounds = win.getBounds();
+  immersionBounds = null;
+}
+
 function setImmersion(on) {
   const next = !!on;
   if (next && (!win || win.isDestroyed())) createWindow();
@@ -948,15 +1083,26 @@ function setImmersion(on) {
     if (!win.isVisible()) win.showInactive();
   }
   if (immersion === next) return immersion;
-  immersion = next;
-  const boundsBefore = win.getBounds();
+  if (next) {
+    immersionBounds ||= win.getBounds();
+    immersionAspect = 0;
+    immersionSession += 1;
+    immersion = true;
+  }
   win.setResizable(!next);
   win.setMovable(!next);
-  const boundsAfter = win.getBounds();
-  if (['x', 'y', 'width', 'height'].some((key) => boundsAfter[key] !== boundsBefore[key])) win.setBounds(boundsBefore);
+  if (next) {
+    restoreImmersionWindow(immersionBounds, false);
+  } else {
+    immersionAspect = 0;
+    immersion = false;
+    syncImmersionBoundsAfterRestore();
+  }
   syncHoverFade();
   sendTo(win, 'win:state', { immersion });
-  if (playbackGuest && !playbackGuest.isDestroyed()) playbackGuest.send('player', { cmd: 'presentation', videoOnly: immersion });
+  if (playbackGuest && !playbackGuest.isDestroyed()) {
+    playbackGuest.send('player', { cmd: 'presentation', videoOnly: immersion, token: playbackToken, immersionSession });
+  }
   notifyFloatState();
   showNotice(immersion ? `已进入纯视频沉浸 · ${settings.hotkeys.toggleImmersion || '启动器开关'} 退出` : '已退出纯视频沉浸');
   return immersion;
@@ -1005,15 +1151,9 @@ function createConsole() {
     icon: path.join(__dirname, '..', 'build', 'icon.ico'),
     backgroundColor: '#1e1e1e',
     autoHideMenuBar: true,
-    // Windows 原生标题栏在浅色系统主题下是一条白条，会和我们自绘的 40px 深色
-    // TitleBar 叠成两层。用 Window Controls Overlay 把网页内容延伸到窗口顶部，
-    // 最小化/最大化/关闭三个系统按钮浮在深色顶栏右上角（VS Code / Wpf.Ui 同款）。
-    // 对应 console.css 里 .topbar 的右侧留白与拖动区域；仅 Windows 有效。
+    // Window Controls Overlay 的颜色、高度与 console.css 的 --chrome / --title-h 一致。
     ...(process.platform === 'win32'
-      ? {
-          titleBarStyle: 'hidden',
-          titleBarOverlay: { color: '#1e1e1e', symbolColor: '#e6e6e6', height: 40 }
-        }
+      ? { titleBarStyle: 'hidden', titleBarOverlay: { color: '#1e1e1e', symbolColor: '#e6e6e6', height: 40 } }
       : {}),
     show: false,
     webPreferences: {
@@ -1036,6 +1176,7 @@ function createConsole() {
 
   consoleWin.once('ready-to-show', () => {
     consoleWin.show();
+    sandboxGuard.startupComplete();
     notifyFloatState();
   });
 
@@ -1046,7 +1187,7 @@ function createConsole() {
     // 屏幕上、进程也不退出，用户还得再去任务栏手动关一次。
     if (quittingFromConsole) return;
     quittingFromConsole = true;
-    for (const w of [win, overlayWin, subWin, dmWin, turnWin, loginWin]) {
+    for (const w of [win, overlayWin, loginWin, discWin]) {
       try {
         if (w && !w.isDestroyed()) w.destroy();
       } catch (err) {
@@ -1068,8 +1209,14 @@ setInterval(() => {
 /* ------------------------------------------------------- 方位标记叠加层 */
 
 let overlayWin = null;
+let overlayReleaseTimer = null;
 let overlayPlacing = false;
 let lastBearing = null;
+
+function clearBearingOverlay() {
+  lastBearing = null;
+  sendTo(overlayWin, 'bearing', { clear: true });
+}
 
 function overlaySize() {
   // 半径 ×2 再留 12% 余量，箭头尖端才不会贴到窗口边被裁掉
@@ -1131,34 +1278,30 @@ function createOverlay() {
     if (locateEnabled() && overlayDisplay().id !== locateDisplayId) sendLocateConfig(false);
   });
 
-  overlayWin.on('closed', () => {
+  const overlay = overlayWin;
+  overlay.on('closed', () => {
+    if (overlayWin !== overlay) return;
+    clearTimeout(overlayReleaseTimer);
+    overlayReleaseTimer = null;
     overlayWin = null;
   });
-
-  overlayWin.loadFile(path.join(__dirname, 'overlay', 'index.html'));
-
-  overlayWin.webContents.on('did-finish-load', () => {
-    if (!overlayWin || overlayWin.isDestroyed()) return;
-    overlayWin.webContents.send('mode', overlayPlacing ? 'place' : 'lock');
-    if (lastBearing) overlayWin.webContents.send('bearing', lastBearing);
+  overlay.webContents.on('did-finish-load', () => {
+    if (overlayWin !== overlay || overlay.isDestroyed()) return;
+    overlay.webContents.send('mode', overlayPlacing ? 'place' : 'lock');
+    if (lastBearing) overlay.webContents.send('bearing', lastBearing);
+    if (settings.bearing.enabled && (win || overlayPlacing) && !overlay.isVisible()) overlay.showInactive();
     sendLocateConfig(true);
   });
-
-  return overlayWin;
+  overlay.loadFile(path.join(__dirname, 'overlay', 'index.html'));
+  return overlay;
 }
 
 function showOverlay() {
-  const w = createOverlay();
-  if (w.isVisible()) return w;
-
-  if (w.webContents.isLoading()) {
-    w.once('ready-to-show', () => {
-      if (!w.isDestroyed()) w.showInactive();
-    });
-  } else {
-    w.showInactive();
-  }
-  return w;
+  clearTimeout(overlayReleaseTimer);
+  overlayReleaseTimer = null;
+  const overlay = createOverlay();
+  if (!overlay.isVisible() && !overlay.webContents.isLoading()) overlay.showInactive();
+  return overlay;
 }
 
 function setOverlayPlacing(placing) {
@@ -1185,20 +1328,27 @@ function setBearingEnabled(on) {
   settings.bearing.enabled = !!on;
 
   if (on) {
-    showOverlay();
+    if (win && !win.isDestroyed()) showOverlay();
   } else {
     overlayPlacing = false;
-    if (overlayWin && !overlayWin.isDestroyed()) {
-      overlayWin.setIgnoreMouseEvents(true, { forward: true });
-      overlayWin.setFocusable(false);
-      overlayWin.hide();
+    clearBearingOverlay();
+    const overlay = overlayWin;
+    if (overlay && !overlay.isDestroyed()) {
+      overlay.setIgnoreMouseEvents(true, { forward: true });
+      overlay.setFocusable(false);
+      overlay.hide();
+      // 短时间内反复切换可以直接复用窗口，闲置后释放独立的渲染进程。
+      clearTimeout(overlayReleaseTimer);
+      overlayReleaseTimer = setTimeout(() => {
+        overlayReleaseTimer = null;
+        if (overlayWin === overlay && !overlay.isDestroyed() && !overlay.isVisible()) overlay.destroy();
+      }, 3000);
     }
-    lastBearing = null;
   }
 
-  if (win && !win.isDestroyed()) win.webContents.send('bearing:state', settings.bearing);
   persist();
   sendLocateConfig(true);
+  broadcast('settings:changed', settings);
   return settings.bearing;
 }
 
@@ -1288,6 +1438,16 @@ function grabAndForward(patch) {
     });
 }
 
+/**
+ * 学到的缩放比例按「视频 + 视频小地图布局（含版本）」记：比例 = 博主小地图半径 / 你的红圈半径，
+ * 换了布局或重新框过范围，同一个视频的比例就变了，得重新学
+ */
+function locateScaleKey() {
+  if (!locateKey) return '';
+  const layout = activeBearingLayout(settings.bearing);
+  return layout ? `${locateKey}|${layout.id}#${layout.revision}` : locateKey;
+}
+
 function locateEnabled() {
   return !!(settings.bearing.enabled && settings.bearing.locate !== false);
 }
@@ -1324,7 +1484,7 @@ function sendLocateConfig(reset) {
   const by = settings.bearing.locateScaleBy || {};
   overlayWin.webContents.send('locate:config', {
     enabled: true,
-    savedScale: (locateKey && by[locateKey]) || 0,
+    savedScale: (locateKey && by[locateScaleKey()]) || 0,
     reset: !!reset
   });
 }
@@ -1345,7 +1505,7 @@ function writeLocateLog(videoDiag) {
     bearingOn: !!settings.bearing.enabled,
     overlay: overlayWin && !overlayWin.isDestroyed() ? (overlayWin.isVisible() ? 'visible' : 'hidden') : 'none',
     key: locateKey,
-    savedScale: (settings.bearing.locateScaleBy || {})[locateKey] || 0,
+    savedScale: (settings.bearing.locateScaleBy || {})[locateScaleKey()] || 0,
     status: locateStatus.status,
     statusMessage: locateStatus.message || '',
     video: videoDiag,
@@ -2261,6 +2421,217 @@ function setTurnSettings(patch = {}) {
   }
 }
 
+/* ---------------------------------------------------- 手柄八方向圆盘 */
+
+let discWin = null;
+let discReady = false;
+let discShown = false;
+let discHighlight = '';
+let chordState = createChordState();
+let activeGamepadSlot = null;
+const gamepadDevices = new Map();
+const gamepadPauses = new Set();
+
+function discSize() {
+  // 与 overlaySize 同一条余量规则：半径 ×2 再留 12%，扇区文字才不会被窗口边裁掉
+  return Math.round(Math.max(60, Number(settings.gamepad.disc.radius) || 132) * 2.24);
+}
+
+function discBounds() {
+  const size = discSize();
+  const area = screen.getPrimaryDisplay().workArea;
+  // 圆盘只在按住 L3 时出现，没定位过就摆主屏正中，手边就是
+  const cx = Number.isFinite(settings.gamepad.disc.x) ? settings.gamepad.disc.x : area.x + area.width / 2;
+  const cy = Number.isFinite(settings.gamepad.disc.y) ? settings.gamepad.disc.y : area.y + area.height / 2;
+  return {
+    x: Math.round(cx - size / 2),
+    y: Math.round(cy - size / 2),
+    width: size,
+    height: size
+  };
+}
+
+/** 扇区标签取自 HOTKEY_META.short，和启动器里的动作名同一份出处 */
+function discLabels() {
+  const shortByKey = new Map(HOTKEY_META.map((meta) => [meta.key, meta.short || meta.label]));
+  const labels = {};
+  for (const [direction, action] of Object.entries(settings.gamepad.map)) {
+    labels[direction] = action ? shortByKey.get(action) || action : '未绑定';
+  }
+  return labels;
+}
+
+function createDisc() {
+  if (discWin && !discWin.isDestroyed()) return discWin;
+
+  const window = new BrowserWindow({
+    ...discBounds(),
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    focusable: false,
+    hasShadow: false,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'disc', 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false
+    }
+  });
+
+  discWin = window;
+  discReady = false;
+  window.setIgnoreMouseEvents(true, { forward: true });
+  window.on('closed', () => {
+    if (discWin !== window) return;
+    discWin = null;
+    discReady = false;
+    resetGamepadSession();
+  });
+  window.webContents.on('render-process-gone', () => {
+    if (!window.isDestroyed()) window.destroy();
+  });
+  window.once('ready-to-show', () => {
+    if (discWin !== window || window.isDestroyed()) return;
+    discReady = true;
+    if (discShown) window.showInactive();
+  });
+  window.webContents.on('did-finish-load', () => {
+    if (discWin === window && !window.isDestroyed()) {
+      window.webContents.send('disc:ui', discUiState(discHighlight));
+    }
+  });
+  window.loadFile(path.join(__dirname, 'disc', 'index.html')).catch((err) => {
+    if (window.isDestroyed()) return;
+    console.warn('[gamepad] 圆盘加载失败：', err.message);
+    window.destroy();
+  });
+  return window;
+}
+
+function discUiState(highlight) {
+  // hold 由高亮扇区现算，不用额外记状态：同一份映射下它只随 highlight 变
+  return {
+    highlight,
+    labels: discLabels(),
+    hold: isHoldAction(settings.gamepad.map[highlight] || '')
+  };
+}
+
+function pushDiscState(highlight, force = false) {
+  if (!force && highlight === discHighlight) return;
+  discHighlight = highlight;
+  if (discWin && !discWin.isDestroyed() && !discWin.webContents.isLoading()) {
+    discWin.webContents.send('disc:ui', discUiState(discHighlight));
+  }
+}
+
+function showDisc() {
+  const window = createDisc();
+  window.setAlwaysOnTop(true, 'screen-saver');
+  window.setBounds(discBounds());
+  discShown = true;
+  pushDiscState('', true);
+  if (discReady) window.showInactive();
+}
+
+function hideDisc() {
+  // 只 hide 不 destroy：圆盘要能反复弹，而重建窗口会连渲染进程一起重新排队
+  if (discWin && !discWin.isDestroyed()) discWin.hide();
+  discShown = false;
+  discHighlight = '';
+}
+
+function resetGamepadSession() {
+  activeGamepadSlot = null;
+  chordState = createChordState();
+  if (discShown) hideDisc();
+  setHoldSpeed(false, 'gamepad');
+}
+
+function gamepadDeviceModels() {
+  return Array.from(gamepadDevices.values(), (device) => device.model);
+}
+
+function notifyGamepadDevices() {
+  sendTo(consoleWin, 'gamepad:devices', gamepadDeviceModels());
+}
+
+function handleGamepadFrame(frame) {
+  const slot = frame?.slot;
+  if (!settings.gamepad.enabled || (!frame?.connected && slot === undefined)) {
+    resetGamepadSession();
+    if (gamepadDevices.size) {
+      gamepadDevices.clear();
+      notifyGamepadDevices();
+    }
+    return;
+  }
+  if (!frame.connected) {
+    if (slot === activeGamepadSlot) resetGamepadSession();
+    if (gamepadDevices.delete(slot)) notifyGamepadDevices();
+    return;
+  }
+
+  const pressed = !!frame.buttons[L3_BUTTON_INDEX];
+  const device = gamepadDevices.get(slot);
+  const freshPress = device?.pressed === false && pressed;
+  if (device) device.pressed = pressed;
+  else {
+    gamepadDevices.set(slot, { model: frame.model, pressed });
+    notifyGamepadDevices();
+  }
+
+  if (gamepadPauses.size || typingInField || capturingHotkey ||
+      (loginWin && BrowserWindow.getFocusedWindow() === loginWin)) {
+    if (activeGamepadSlot !== null) resetGamepadSession();
+    return;
+  }
+  // 圆盘归本次按下左摇杆的设备。首次报告就是按住时，先等该设备松开。
+  if (activeGamepadSlot === null && freshPress) activeGamepadSlot = slot;
+  if (activeGamepadSlot !== slot) return;
+
+  const step = stepChord(chordState, frame, settings.gamepad);
+  chordState = step.state;
+  if (!step.active) {
+    activeGamepadSlot = null;
+    if (discShown) hideDisc();
+  } else {
+    if (!discShown) showDisc();
+    pushDiscState(step.highlighted);
+  }
+  if (step.release) handleHotkey(step.release, 'up', 'gamepad');
+  if (step.press) handleHotkey(step.press, 'down', 'gamepad');
+  if (step.fired) handleHotkey(step.fired);
+}
+
+function setGamepadEnabled(enabled) {
+  if (settings.gamepad.enabled === enabled) return;
+  settings.gamepad.enabled = enabled;
+  if (enabled) {
+    gamepad.start(handleGamepadFrame);
+  } else {
+    stopGamepadPoller();
+    handleGamepadFrame(null);
+    if (discWin && !discWin.isDestroyed()) discWin.destroy();
+  }
+}
+
+function stopGamepadPoller() {
+  try {
+    gamepad.stop();
+  } catch (err) {
+    console.warn('[gamepad] 停止轮询失败：', err.message);
+  }
+}
+
 /* -------------------------------------------------------------- 全局热键 */
 
 function sendPlayerAction(action) {
@@ -2278,8 +2649,8 @@ function sendPlayerAction(action) {
 }
 
 /** 热键动作的唯一入口：键盘加速器和鼠标侧键都走这里 */
-function handleHotkey(key, phase) {
-  if (key === 'holdSpeed') return setHoldSpeed(phase === 'down');
+function handleHotkey(key, phase, source = 'keyboard') {
+  if (key === 'holdSpeed') return setHoldSpeed(phase === 'down', source);
   if (capturingHotkey) return;
   if (key === 'cycleSpeed' && (typingInField || (loginWin && !loginWin.isDestroyed() && BrowserWindow.getFocusedWindow() === loginWin))) return;
   if (key === 'cycleSpeed') return cyclePlaybackRate();
@@ -2441,6 +2812,7 @@ async function fetchVideoInfo(id) {
       ok: true,
       id: d.bvid || id,
       title: d.title || '',
+      cover: typeof d.pic === 'string' ? d.pic : '',
       owner: d.owner ? d.owner.name : '',
       pages: (d.pages || []).map((p) => ({ page: p.page, part: p.part, duration: p.duration }))
     };
@@ -2532,7 +2904,6 @@ function openLogin() {
       clearInterval(timer);
       console.log('[bili] 登录成功：', nav.uname, nav.vip ? '(大会员)' : '');
       broadcast('login:state', nav);
-      reloadSubtitle();
       currentLoginWindow.close();
     } finally {
       checking = false;
@@ -2557,7 +2928,19 @@ function registerIpc() {
     }
     event.sender.setAudioMuted(true);
     playbackGate = 0;
-    event.returnValue = { ...guestPlaybackSettings(), token: ++playbackToken, ...(immersion ? { videoOnly: true } : {}) };
+    immersionAspect = 0;
+    event.returnValue = {
+      ...guestPlaybackSettings(), token: ++playbackToken, ...(immersion ? { videoOnly: true, immersionSession } : {})
+    };
+  });
+  ipcMain.on('player:video-size', (event, message) => {
+    if (!immersion || !isPlaybackMessage(event, message) || message.immersionSession !== immersionSession) return;
+    const { width, height } = message;
+    if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 0 || height < 0) return;
+    const aspect = width && height ? width / height : 0;
+    if (aspect === immersionAspect) return;
+    immersionAspect = aspect;
+    fitImmersionWindow();
   });
   ipcMain.on('player:gating', (event, message) => {
     if (isPlaybackMessage(event, message) && Number.isSafeInteger(message.seq) && message.seq > playbackGate) {
@@ -2595,13 +2978,14 @@ function registerIpc() {
       floatState: floatState(),
       playbackState: playbackState(),
       hotkeys: HOTKEY_META,
+      // 手柄圆盘的可绑动作表要连白名单一起给界面，否则启动器会列出圆盘其实不认的动作
+      gamepadDirs: GAMEPAD_DIR_UI,
+      gamepadActions: GAMEPAD_ACTION_ALLOWLIST,
+      gamepadModels: gamepadDeviceModels(),
       failedHotkeys,
       initialUrl: OPEN_ARG,
       nav,
-      // 框选圆环的出厂初值。**不进标定列表**，只用来决定第一次打开标定时圆环落在哪，
-      // 免得一打开就偏到画面外、用户点「完成」直接存下一个错区域。
-      seedRoi: SEED_ROI,
-      webviewPreload: pathToFileURL(path.join(__dirname, 'webview-preload.js')).href,
+      playbackCompatibility: supportsPlaybackCompatibility(),
       version: app.getVersion(),
       // 界面要能一眼看出「单键/侧键的全局钩子到底起来了没有」，
       // 否则热键不响应时只能靠猜
@@ -2624,11 +3008,17 @@ function registerIpc() {
     // 而这边也已经退出 —— 用户看到的现象就是「点了按钮，程序直接消失」。
     if (saveTimer) flushSettings();
     const hadLock = app.hasSingleInstanceLock();
+    stopGamepadPoller();
+    handleGamepadFrame(null);
     if (hadLock) app.releaseSingleInstanceLock();
     const result = await relaunchElevated();
     // UAC 被取消：把锁要回来，继续以普通权限运行
-    if (!result.ok && hadLock) app.requestSingleInstanceLock();
-    if (result.ok) setTimeout(() => app.exit(0), 400);
+    if (!result.ok) {
+      if (hadLock) app.requestSingleInstanceLock();
+      if (settings.gamepad.enabled) gamepad.start(handleGamepadFrame);
+    } else {
+      setTimeout(() => app.exit(0), 400);
+    }
     return result;
   });
 
@@ -2643,13 +3033,13 @@ function registerIpc() {
     if (capturingHotkey) cancelTemporarySpeed();
   });
 
-  /* ---- 方位标记：视频侧只上报一个角度，主进程转发给叠加窗 ---- */
-
-  ipcMain.on('overlay:bearing', (_e, payload) => {
+  ipcMain.on('overlay:bearing', (event, payload) => {
+    if (event.sender !== win?.webContents || !payload || !settings.bearing.enabled) return;
+    const layout = activeBearingLayout(settings.bearing);
+    if (!payload.clear && (payload.layoutId !== layout.id || payload.revision !== layout.revision)) return;
     lastBearing = payload;
-    if (overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('bearing', payload);
+    sendTo(overlayWin, 'bearing', payload);
   });
-  ipcMain.handle('turn:edit', (_e, on) => setTurnEditing(on));
 
   ipcMain.handle('overlay:enable', (_e, on) => setBearingEnabled(on));
 
@@ -2703,7 +3093,7 @@ function registerIpc() {
   ipcMain.on('locate:learned', (event, scale) => {
     if (!overlayWin || overlayWin.isDestroyed() || event.sender !== overlayWin.webContents) return;
     if (!locateKey || !Number.isFinite(scale) || scale < 0.3 || scale > 3) return;
-    settings.bearing.locateScaleBy = { ...(settings.bearing.locateScaleBy || {}), [locateKey]: Math.round(scale * 1000) / 1000 };
+    settings.bearing.locateScaleBy = { ...(settings.bearing.locateScaleBy || {}), [locateScaleKey()]: Math.round(scale * 1000) / 1000 };
     persist();
   });
   ipcMain.on('locate:status', (event, s) => {
@@ -2713,45 +3103,42 @@ function registerIpc() {
   });
   ipcMain.handle('locate:state', () => ({ ...locateStatus, enabled: locateEnabled() }));
 
-  /**
-   * 手动自动定心的结果。访客算出的 dx/dy 是「视频像素」，这里换算成归一化偏移，
-   * 直接写进该视频的标定（roiBy[id] 优先，否则全局 rois）——这就是「固定住」：
-   * 下次打开还是对准的，浮窗里的临时修正也会随新标定归零。
-   *
-   * 只接受 ok && applied 的结果；失败 / 取消不改任何标定。
-   */
-  ipcMain.handle('bearing:auto-center-result', (_e, res) => {
-    const p = res && typeof res === 'object' ? res : {};
-    let out = { ok: !!p.ok, applied: !!p.applied, reason: p.reason || '' };
+  ipcMain.handle('bearing:layout', (event, command) => {
+    const bearing = settings.bearing;
+    const fromFloat = !!win && event.sender === win.webContents;
+    const fromConsole = !!consoleWin && event.sender === consoleWin.webContents;
+    const operations = fromFloat ? ['select', 'create', 'calibrate'] : fromConsole ? ['select', 'default', 'rename', 'remove'] : [];
+    if (!operations.includes(command?.op)) return { ok: false, reason: 'invalid' };
+    const previous = activeBearingLayout(bearing);
+    const result = applyBearingLayout(bearing, command);
+    if (result.ok) {
+      const current = activeBearingLayout(bearing);
+      if (current.id !== previous.id || current.revision !== previous.revision) {
+        clearBearingOverlay();
+        // mod · 博主位置点：换了视频小地图布局，按新布局的比例重来
+        sendLocateConfig(true);
+      }
+      persist();
+      broadcast('settings:changed', settings);
+    }
+    return { ...result, bearing };
+  });
 
-    if (p.ok && p.applied) {
-      const b = settings.bearing || (settings.bearing = {});
-      const rawId = String(p.videoId || settings.lastVideoId || '');
-      const keys = Object.keys(b.roiBy || {});
-      const key = rawId && b.roiBy && b.roiBy[rawId] ? rawId : keys.find((k) => k.toLowerCase() === rawId.toLowerCase());
-      const own = key && Array.isArray(b.roiBy[key]) && b.roiBy[key].length ? b.roiBy[key] : null;
-      const list = own || (Array.isArray(b.rois) ? b.rois : null);
-      const idx = Math.max(0, Math.min(Number(p.roiIndex) || 0, (list ? list.length : 0) - 1));
-      const roi = list && list[idx];
-
-      if (roi && Number.isFinite(p.dcx) && Number.isFinite(p.dcy)) {
-        roi.cx = Math.min(0.999, Math.max(0.001, roi.cx + p.dcx));
-        roi.cy = Math.min(0.999, Math.max(0.001, roi.cy + p.dcy));
-        if (own) b.roiBy[key] = list;
-        else b.rois = list;
-        // 自动定心成功本身就说明这块区域已经对准，别再提示「还没标定」
-        b.calibrated = true;
+  ipcMain.handle('bearing:auto-center-result', (event, result) => {
+    const bearing = settings.bearing;
+    const layout = activeBearingLayout(bearing);
+    if (event.sender !== win?.webContents || !result || !bearing.enabled ||
+        layout.id !== result.layoutId || layout.revision !== result.revision) return { ok: false, reason: 'invalid' };
+    let out = { ok: false, reason: result.reason };
+    if (result.ok) {
+      const saved = applyBearingLayout(bearing, { ...result, op: 'center', id: layout.id });
+      out = saved.ok ? { ok: true } : { ok: false, reason: 'save-failed' };
+      if (saved.ok) {
         persist();
-        // 两边都通知：浮窗会拿新标定重挂识别，启动器刷新文案
         broadcast('settings:changed', settings);
-        out = { ok: true, applied: true, dx: p.dx, dy: p.dy, roi };
-      } else {
-        out = { ok: false, applied: false, reason: 'save-failed' };
       }
     }
-
-    // 启动器也要看到结果（浮窗这时可能被游戏压住，用户看不到它的 toast）
-    sendTo(consoleWin, 'auto-center-result', out);
+    if (result.manual && result.reason !== 'reset') sendTo(consoleWin, 'auto-center-result', out);
     return out;
   });
   /* ---- 游戏内字幕 ---- */
@@ -2770,6 +3157,7 @@ function registerIpc() {
     onPageSubtitleLive(text);
   });
   ipcMain.handle('subtitle:enable', (_e, on) => setSubtitleEnabled(on));
+  ipcMain.handle('turn:edit', (_e, on) => setTurnEditing(on));
   ipcMain.handle('subtitle:edit', (_e, on) => setSubtitleEditing(on));
   ipcMain.handle('subtitle:style', (_e, patch) => setSubtitleStyle(patch && typeof patch === 'object' ? patch : {}));
   ipcMain.handle('subtitle:state', () => subtitlePublicState());
@@ -2836,6 +3224,7 @@ function registerIpc() {
 
   ipcMain.handle('settings:save', (_e, patch = {}) => {
     const playbackChanged = updatePlaybackSettings(settings, patch);
+    if (typeof patch.gamepadEnabled === 'boolean') setGamepadEnabled(patch.gamepadEnabled);
     if (HOLD_PLAYBACK_RATES.includes(patch.holdPlaybackRate)) settings.holdPlaybackRate = patch.holdPlaybackRate;
     if (typeof patch.hoverFadeEnabled === 'boolean') {
       settings.hoverFadeEnabled = patch.hoverFadeEnabled;
@@ -2871,28 +3260,7 @@ function registerIpc() {
       // 打开自动暂停时字幕层可能是关着的，字幕数据要单独拉起来
       ensureSubtitleLoaded();
     }
-    if (patch.bearing) {
-      const b = patch.bearing;
-      if (b.calibrated !== undefined) settings.bearing.calibrated = !!b.calibrated;
-      if (typeof b.locate === 'boolean') setLocateEnabled(b.locate);
-      // 视频里的小地图重新框过：这个视频之前学到的缩放比例作废
-      if (Array.isArray(b.rois) && b.videoId && settings.bearing.locateScaleBy) {
-        delete settings.bearing.locateScaleBy[b.videoId];
-        if (b.videoId === locateKey) sendLocateConfig(true);
-      }
-
-      if (Array.isArray(b.rois)) {
-        const rois = dropLegacySeeds(b.rois).slice(0, 4);
-        settings.bearing.rois = rois;
-        if (b.videoId) {
-          // 清空时必须把这个视频的专属记录一起删掉。以前只清全局 rois，
-          // roiBy 里还留着 —— 看着「清除本视频标定」成功了，重载视频又回来了，
-          // 因为取区域时优先读 roiBy。
-          if (rois.length) settings.bearing.roiBy[b.videoId] = rois;
-          else delete settings.bearing.roiBy[b.videoId];
-        }
-      }
-    }
+    if (patch.bearing && typeof patch.bearing.locate === 'boolean') setLocateEnabled(patch.bearing.locate);
     persist();
     broadcast('settings:changed', settings);
     return settings;
@@ -2937,6 +3305,16 @@ function registerIpc() {
     return { hotkeys: settings.hotkeys, failed, hookRunning: hookHotkeys.isRunning() };
   });
 
+  const saveGamepadMap = (map) => {
+    resetGamepadSession();
+    settings.gamepad = mergeGamepadSettings(settings.gamepad, { map });
+    persist();
+    broadcast('settings:changed', settings);
+    return settings.gamepad;
+  };
+  ipcMain.handle('gamepad:update', (_e, map = {}) => saveGamepadMap(map));
+  ipcMain.handle('gamepad:reset', () => saveGamepadMap(DEFAULT_GAMEPAD.map));
+
   ipcMain.handle('win:action', (_e, action, payload) => {
     // 下面这几个动作主要由启动器发起，而启动器点它们的时候浮窗往往还没起，
     // 所以必须放在「浮窗存在」的守卫之前；否则按钮点了没有任何反应。
@@ -2966,20 +3344,19 @@ function registerIpc() {
           ? path.join(process.resourcesPath, 'licenses', 'NOTICE-GIFA.txt')
           : path.join(app.getAppPath(), 'build', 'LICENSE.txt'));
       case 'calib':
-        // 框选要看着视频拖圆环，只能在浮窗里做 —— 这里负责把它叫起来
-        if (!win || win.isDestroyed()) createWindow();
+        if (!win || win.isDestroyed() || !playbackGuest || !settings.lastVideoId) return false;
+        if (payload?.op !== 'create' && payload?.op !== 'calibrate') return false;
+        if (settings.clickThrough) return 'click-through';
         if (immersion) setImmersion(false);
-        sendTo(win, 'float:cmd', { cmd: 'calib' });
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+        sendTo(win, 'float:cmd', { cmd: 'calib', command: payload });
         return true;
-      case 'autocenter': {
-        // 自动定心也只在浮窗里做：浮窗没起就先起，等它加载完再把命令递过去
-        const fresh = !win || win.isDestroyed();
-        if (fresh) createWindow();
-        const send = () => sendTo(win, 'float:cmd', { cmd: 'autocenter' });
-        if (fresh) setTimeout(send, 1500);
-        else send();
+      case 'autocenter':
+        if (!win || win.isDestroyed() || !playbackGuest || !settings.lastVideoId) return false;
+        sendTo(win, 'float:cmd', { cmd: 'autocenter' });
         return true;
-      }
       case 'dump':
         if (win && !win.isDestroyed()) sendTo(win, 'float:cmd', { cmd: 'dump' });
         return true;
@@ -2997,6 +3374,9 @@ function registerIpc() {
       case 'minimize':
         win.minimize();
         break;
+      case 'open-video-browser':
+        if (_e.sender !== win.webContents || _e.senderFrame !== _e.sender.mainFrame || !isPlaybackPage(payload)) return false;
+        return shell.openExternal(payload).then(() => true, () => false);
       case 'close':
         // 只关跟跑浮窗，不退出程序 —— 启动器还在，随时可以再点「启动跟跑」。
         // 反方向不一样：关启动器会连带收掉所有窗口并退出（见 createConsole）。
@@ -3039,12 +3419,17 @@ function registerIpc() {
     return true;
   });
 
+  let latestVideoLoad = 0;
   ipcMain.handle('bili:load', async (_e, payload = {}) => {
+    const load = ++latestVideoLoad;
     const resolved = await resolveInput(payload.text);
+    if (load !== latestVideoLoad) return { ok: false, message: '已发出新的播放请求' };
     if (!resolved.ok) return { ok: false, message: resolved.message };
 
     const p = Number(payload.p) || resolved.p || 1;
     const info = await fetchVideoInfo(resolved.id);
+    // 旧请求迟到时不能覆盖当前视频的观看记录。
+    if (load !== latestVideoLoad) return { ok: false, message: '已发出新的播放请求' };
     const id = (info.ok && info.id) || resolved.id;
     const pages = info.ok ? info.pages : [];
 
@@ -3052,11 +3437,13 @@ function registerIpc() {
     const sameVideo =
       settings.lastVideoId &&
       String(settings.lastVideoId).toLowerCase() === String(id).toLowerCase();
+    const cover = (info.ok && info.cover) || (sameVideo ? settings.lastCover : '') || '';
     noteWatched(settings, {
       text: payload.text,
       p,
       id,
       title: info.ok ? info.title : sameVideo ? settings.lastTitle : '',
+      cover,
       pageCount: pages.length || (sameVideo ? settings.lastPageCount : 0)
     });
     persist();
@@ -3070,6 +3457,7 @@ function registerIpc() {
       url: buildUrl(id, p),
       title: info.ok ? info.title : '',
       owner: info.ok ? info.owner : '',
+      cover,
       pages,
       message: info.ok ? '' : `读不到分 P 信息（${info.message}），已直接载入`
     };
@@ -3077,6 +3465,88 @@ function registerIpc() {
 }
 
 /* ---------------------------------------------------------------- 生命周期 */
+
+let updates;
+
+function updateSender(event) {
+  return consoleWin && !consoleWin.isDestroyed() && event.sender === consoleWin.webContents &&
+    event.senderFrame && event.senderFrame === consoleWin.webContents.mainFrame &&
+    event.senderFrame.url === pathToFileURL(path.join(__dirname, 'console', 'index.html')).href;
+}
+
+async function registerUpdates() {
+  const directory = programDir();
+  const resources = process.resourcesPath;
+  const updater = await resolveUpdater({
+    packaged: app.isPackaged, platform: process.platform, arch: process.arch, mode: installMode, programDir: directory,
+    resourcesPath: resources, selfExtracting: !!(process.env.PORTABLE_EXECUTABLE_DIR || process.env.PORTABLE_EXECUTABLE_FILE)
+  });
+  const version = app.getVersion();
+  updates = createUpdateController({
+    version, updater, client: githubClient(), tempDir: app.getPath('temp'),
+    updated: process.argv.includes('--gifa-updated'),
+    onState: state => sendTo(consoleWin, 'update:state', state),
+    async confirmInstall(targetVersion) {
+      if (overlayPlacing || capturingHotkey || (loginWin && !loginWin.isDestroyed())) {
+        throw new Error('请先完成登录、快捷键录制或方位标定，再安装更新。');
+      }
+      const result = await dialog.showMessageBox(consoleWin, {
+        type: 'question', title: '安装 GIFA 更新', message: `重启并更新到 v${targetVersion}？`,
+        detail: '浮窗播放器将停止，更新后会重新启动 GIFA。你的设置、标定和 B 站登录状态会保留。',
+        buttons: ['稍后', '重启并安装'], cancelId: 0, defaultId: 0, noLink: true
+      });
+      return result.response === 1;
+    },
+    async prepareInstall({ manifestPath, artifactPath }) {
+      if (!isElevated()) throw new Error('请以管理员身份运行 GIFA，再安装更新。');
+      if (updater.mode === 'installed' && fs.existsSync(path.join(directory, 'data'))) {
+        throw new Error('安装目录仍有旧绿色版的 data，请先将它备份并迁出，再安装更新。');
+      }
+      if (!flushSettings(true)) throw new Error('无法保存当前设置，未启动更新器。');
+      try { await biliSession().cookies.flushStore(); }
+      catch { throw new Error('无法刷新本地登录状态，未启动更新器。'); }
+      const args = ['--apply', updater.mode, directory, String(process.pid), version, manifestPath, artifactPath];
+      await new Promise((resolve, reject) => {
+        execFile(updater.helper, args, { windowsHide: true, timeout: 180000 }, (error, _stdout, stderr) => {
+          if (!error) return resolve();
+          const code = /^GIFA_UPDATE_ERROR ([A-Z_]+)$/.exec(stderr.trim())?.[1];
+          const messages = {
+            LEGACY_DATA: '安装目录仍有旧绿色版的 data，请先将它备份并迁出。',
+            SCOPE: '无法确认原安装位置或安装范围，请到官方发布页手动升级。',
+            UNSAFE_PATH: '当前目录的权限或路径不支持安全更新，请到官方发布页手动升级。',
+            INTERRUPTED: '检测到上次更新留下的备份。请先保留备份和 data，再手动修复。',
+            NO_KEY: '此构建未配置更新公钥，请从官方发布页获取新版。',
+            NOT_ELEVATED: '请以管理员身份运行 GIFA，再安装更新。',
+            BUSY: '另一个更新或 GIFA 实例正在运行，请关闭后重试。'
+          };
+          console.warn('[update] helper preflight:', error.code, code || 'PREPARE_FAILED');
+          reject(new Error(messages[code] || '更新器无法准备安装，请检查文件占用和可用空间。'));
+        });
+      });
+    },
+    quit: () => app.quit()
+  });
+
+  const actions = {
+    status: updates.snapshot,
+    check: updates.check,
+    download: updates.download,
+    cancel: updates.cancel,
+    install: updates.install,
+    'open-releases': async () => {
+      await shell.openExternal(RELEASES_PAGE);
+      return updates.snapshot();
+    }
+  };
+  for (const [action, handle] of Object.entries(actions)) {
+    ipcMain.handle('update:' + action, event => {
+      if (!updateSender(event)) throw new Error('无权使用更新服务');
+      return handle();
+    });
+  }
+
+  installExitHook(app, updates);
+}
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -3102,14 +3572,23 @@ if (!gotLock) {
     // 保证窗口最小化后全局钩子照常工作（这正是「在游戏里按热键」的核心场景）。
     powerSaveBlocker.start('prevent-app-suspension');
     if (process.platform === 'win32') app.setAppUserModelId('com.finallawer.genshin-route-buddy');
-    powerMonitor.on('suspend', cancelTemporarySpeed);
-    powerMonitor.on('lock-screen', cancelTemporarySpeed);
+    powerMonitor.on('suspend', () => {
+      gamepadPauses.add('suspend');
+      cancelTemporarySpeed();
+    });
+    powerMonitor.on('lock-screen', () => {
+      gamepadPauses.add('lock');
+      cancelTemporarySpeed();
+    });
+    powerMonitor.on('unlock-screen', () => gamepadPauses.delete('lock'));
     powerMonitor.on('resume', () => {
+      gamepadPauses.delete('suspend');
       cancelTemporarySpeed();
       hookHotkeys.rearm();
     });
 
     loadSettings();
+    normalizeModSettings();
     // 调试用：本次启动强制打开方位标记，不写进设置文件
     if (process.argv.includes('--bearing')) settings.bearing.enabled = true;
     try {
@@ -3118,8 +3597,17 @@ if (!gotLock) {
       /* ignore */
     }
     registerIpc();
-    createConsole(); // 先出启动器，配置好了再点「启动跟跑」
+    await registerUpdates().catch(error => console.warn('[update] initialization failed:', error.message));
+    for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
+      screen.on(event, fitImmersionWindow);
+    }
+    const launcher = createConsole(); // 先出启动器，配置好了再点「启动跟跑」
+    launcher.on('close', event => {
+      if (updates?.isPreparing()) event.preventDefault();
+    });
     registerHotkeys();
+    // Windows 手柄输入由独立子进程处理，关闭手柄快捷键时无需启动它。
+    if (settings.gamepad.enabled) gamepad.start(handleGamepadFrame);
 
     // `--open BVxxx` 是从快捷方式直接带视频来的，那就顺手把浮窗也起来
     if (OPEN_ARG) createWindow();
@@ -3130,10 +3618,25 @@ if (!gotLock) {
       createWindow();
     }
 
-    if (settings.bearing.enabled && win) showOverlay();
     if (settings.subtitle.enabled) showSubtitleWindow();
     if (settings.danmaku.enabled) showDanmakuWindow();
     if (settings.turn.enabled) showTurnWindow();
+    // mod · 退出时把字幕 / 弹幕 / 方向提示窗一起收掉（关启动器 = 退出整个应用）
+    app.on('before-quit', () => {
+      try {
+        for (const w of [subWin, dmWin, turnWin]) if (w && !w.isDestroyed()) w.destroy();
+        grabber.stop(); // 博主位置点的截屏小助手（PowerShell）
+      } catch {
+        /* 已经在关；上游测试替身里也没有这几个窗口 */
+      }
+    });
+    // mod · B 站登录 / 退出后，AI 字幕的可用性变了：重新读一次字幕轨
+    let loginReloadTimer = null;
+    biliSession().cookies.on('changed', (_event, cookie) => {
+      if (!cookie || cookie.name !== 'SESSDATA') return;
+      clearTimeout(loginReloadTimer);
+      loginReloadTimer = setTimeout(reloadSubtitle, 1500);
+    });
     // 换分辨率 / 插拔显示器：弹幕层要重新铺满主屏
     screen.on('display-metrics-changed', fitDanmakuWindow);
     screen.on('display-added', fitDanmakuWindow);
@@ -3156,10 +3659,10 @@ if (!gotLock) {
   app.on('window-all-closed', () => app.quit());
   app.on('will-quit', () => {
     clearInterval(hoverTimer);
-    grabber.stop();
     cancelTemporarySpeed();
     if (saveTimer) flushSettings();
     globalShortcut.unregisterAll();
+    stopGamepadPoller();
     try {
       hookHotkeys.apply({}, null); // 清空映射并停止钩子
     } catch (err) {

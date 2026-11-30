@@ -21,7 +21,7 @@ function walk(rel) {
   }
   for (const ent of fs.readdirSync(abs)) walk(path.join(rel, ent));
 }
-for (const top of ['package.json', 'src', 'build']) if (fs.existsSync(path.join(dir, top))) walk(top);
+for (const top of ['package.json', 'src', 'build/icon.ico']) if (fs.existsSync(path.join(dir, top))) walk(top);
 const pkg = JSON.parse(fs.readFileSync(path.join(asar, 'package.json'), 'utf8'));
 console.log(`checked ${n} files, ${bad} mismatches; main=${pkg.main}`);
 process.exitCode = bad ? 1 : 0;

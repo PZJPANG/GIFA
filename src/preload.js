@@ -8,10 +8,25 @@ contextBridge.exposeInMainWorld('api', {
   action: (name, payload) => ipcRenderer.invoke('win:action', name, payload),
   load: (payload) => ipcRenderer.invoke('bili:load', payload),
   nav: () => ipcRenderer.invoke('bili:nav'),
+  updateStatus: () => ipcRenderer.invoke('update:status'),
+  updateCheck: () => ipcRenderer.invoke('update:check'),
+  updateDownload: () => ipcRenderer.invoke('update:download'),
+  updateCancel: () => ipcRenderer.invoke('update:cancel'),
+  updateInstall: () => ipcRenderer.invoke('update:install'),
+  updateOpenReleases: () => ipcRenderer.invoke('update:open-releases'),
+  onUpdateState: (callback) => {
+    const listener = (_event, snapshot) => callback(snapshot);
+    ipcRenderer.on('update:state', listener);
+    return () => { ipcRenderer.removeListener('update:state', listener); };
+  },
   // 游戏内热键需要管理员身份（UIPI），由用户在启动器里按需触发 UAC 提权重启
   relaunchElevated: () => ipcRenderer.invoke('app:relaunch-elevated'),
   updateHotkeys: (hotkeys) => ipcRenderer.invoke('hotkeys:update', hotkeys),
   resetHotkeys: () => ipcRenderer.invoke('hotkeys:reset'),
+  // 手柄八方向圆盘的动作绑定；map 是「方位名 → 动作名」，缺的方位沿用当前设置
+  updateGamepad: (map) => ipcRenderer.invoke('gamepad:update', map),
+  resetGamepad: () => ipcRenderer.invoke('gamepad:reset'),
+  onGamepadDevices: (cb) => ipcRenderer.on('gamepad:devices', (_e, models) => cb(models)),
 
   // 方位标记：角度是高频数据，用单向 send 避免 invoke 的往返开销
   bearing: (payload) => ipcRenderer.send('overlay:bearing', payload),
@@ -28,12 +43,11 @@ contextBridge.exposeInMainWorld('api', {
   overlayPlace: (on) => ipcRenderer.invoke('overlay:place', on),
   overlayPlaceState: () => ipcRenderer.invoke('overlay:place-state'),
   overlayRadius: (r) => ipcRenderer.invoke('overlay:radius', r),
-  // 手动自动定心的结果：由浮窗转交主进程，把修正写进该视频的标定
+  updateBearingLayout: (command) => ipcRenderer.invoke('bearing:layout', command),
   autoCenterResult: (r) => ipcRenderer.invoke('bearing:auto-center-result', r),
   onAutoCenterResult: (cb) => ipcRenderer.on('auto-center-result', (_e, r) => cb(r)),
   saveDump: (p) => ipcRenderer.invoke('overlay:dump-save', p),
   revealDump: () => ipcRenderer.invoke('overlay:reveal-dump'),
-  onBearingState: (cb) => ipcRenderer.on('bearing:state', (_e, s) => cb(s)),
 
   // 游戏内字幕：浮窗上报播放心跳（高频，单向 send）；启动器开关 / 调位置 / 调样式
   subtitleTime: (payload) => ipcRenderer.send('subtitle:time', payload),

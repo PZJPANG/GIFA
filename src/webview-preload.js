@@ -41,6 +41,7 @@ let cleanOn = false;
 let cleanStyle = null;
 let videoOnly = false;
 let videoOnlyStyle = null;
+let immersionSession = 0;
 
 /* 播放偏好在文档启动最早期同步读取。主进程同时把 guest 原生静音，
  * 因此 B 站的 autoplay / 首次 video 创建不会在恢复设置前漏出默认音量。 */
@@ -70,6 +71,7 @@ try {
   playbackPrefs = normalizePlaybackPrefs(initial);
   playbackToken = initial && initial.token;
   videoOnly = !!(initial && initial.videoOnly);
+  immersionSession = initial?.immersionSession || 0;
 } catch {
   /* 旧主进程 / 测试环境没有同步设置通道时使用默认值 */
 }
@@ -184,6 +186,9 @@ function applyIncomingPlaybackPreferences(raw) {
 
 /* ------------------------------------------------------------- 元素发现 */
 
+// undefined：尚未确认或有多个候选；null：确认没有 video。
+let soleDocumentVideo;
+
 function visibleArea(v) {
   const r = v.getBoundingClientRect();
   if (r.width < 80 || r.height < 60) return 0;
@@ -193,8 +198,10 @@ function visibleArea(v) {
 }
 
 function pickVideo() {
-  const list = Array.from(document.querySelectorAll('video'));
-  if (!list.length) return null;
+  const list = document.querySelectorAll('video');
+  soleDocumentVideo = list.length < 2 ? list[0] || null : undefined;
+  if (soleDocumentVideo !== undefined) return soleDocumentVideo;
+
   let best = null;
   let bestArea = 0;
   for (const v of list) {
@@ -207,28 +214,44 @@ function pickVideo() {
   return best || list[0];
 }
 
+function hasConfirmedVideo() {
+  return soleDocumentVideo !== undefined && soleDocumentVideo === video && (!video || document.contains(video));
+}
+
+function addedVideo(records) {
+  for (const { addedNodes } of records) {
+    for (const node of addedNodes) {
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      if (node.matches('video') || (node.firstElementChild && node.querySelector('video'))) return true;
+    }
+  }
+  return false;
+}
+
 const EVENTS = [
   'play', 'pause', 'timeupdate', 'durationchange', 'loadedmetadata',
   'ratechange', 'volumechange', 'ended', 'waiting', 'playing',
-  'seeking', 'seeked', 'error', 'canplay', 'emptied'
+  'seeking', 'seeked', 'error', 'loadeddata', 'canplay', 'emptied', 'resize'
 ];
 
 function bind(v) {
   if (v === video) return;
+  if (BEARING.enabled) stopBearingLoop();
   if (video) {
     for (const ev of EVENTS) video.removeEventListener(ev, onEvent, true);
   }
   if (video) video.removeAttribute('data-gifa-video');
   video = v;
   if (!v) {
+    if (BEARING.enabled) startBearingLoop();
+    reportImmersionSize();
     push(true);
     return;
   }
   v.setAttribute('data-gifa-video', '');
   setVideoOnly(videoOnly);
   gatePlayback(v);
-  // 换了视频元素：小地图布局可能完全不同，自动定心从头学
-  resetAutoCenter('切换视频元素');
+  if (BEARING.enabled) startBearingLoop();
   for (const ev of EVENTS) v.addEventListener(ev, onEvent, true);
   if (!v.paused && !v.ended && v.readyState >= 3) notifyPlaybackReady(v);
   if (pendingPlay) {
@@ -241,6 +264,7 @@ function bind(v) {
 
 function onEvent(event) {
   if (!video || (event && event.target !== video)) return;
+  if (event && ['loadedmetadata', 'resize', 'emptied'].includes(event.type)) reportImmersionSize();
   if (playbackInit.src !== playbackSource(video)) gatePlayback(video);
   if (!playbackInit.ready) {
     if (event && playbackUserControls.has(event.type)) reportPlaybackChange(video, event.type, true);
@@ -293,7 +317,9 @@ for (const type of ['loadstart', 'emptied', 'loadedmetadata', 'play', 'playing']
   document.addEventListener(type, capturePlaybackStart, true);
 }
 
-new MutationObserver(() => {
+new MutationObserver((records) => {
+  // 单个候选始终会被选中。还在文档里且没有新增候选时，无需读布局。
+  if (hasConfirmedVideo() && !addedVideo(records)) return;
   const v = pickVideo();
   if (v !== video) bind(v);
 }).observe(document, { childList: true, subtree: true });
@@ -320,7 +346,10 @@ function idFromUrl(u) {
 function snapshot() {
   const p = partFromUrl(location.href);
   const vid = idFromUrl(location.pathname);
-  if (!video || !video.isConnected) return { found: false, p, vid };
+  if (!video || !video.isConnected) {
+    const verification = /^(验证码|安全验证)\s*[_-]\s*(哔哩哔哩|bilibili)/i.test(document.title);
+    return { found: false, p, vid, verification };
+  }
   const d = video.duration;
   return {
     found: true,
@@ -332,7 +361,8 @@ function snapshot() {
     rate: video.playbackRate || 1,
     muted: video.muted || video.volume === 0,
     volume: video.muted ? 0 : video.volume,
-    ready: video.readyState >= 3,
+    ready: video.readyState >= 2,
+    mediaError: video.error?.code || 0,
     title: document.title.replace(/\s*[-_]\s*bilibili.*$/i, '').trim()
   };
 }
@@ -359,21 +389,21 @@ function push(force) {
  */
 const BEARING = {
   enabled: false,
-  /**
-   * 识别区域列表。同一个视频里画面布局会变 ——
-   * 平时是游戏原生的迷你小地图（左上角），讲到路线时常常是剪辑放大的地图贴片，
-   * 两者大小、位置完全不同。用单一区域必然一半时间在瞎读，所以按列表存多块，
-   * 每帧挑最可信的一块用。
-   */
-  rois: [],
+  roi: null,
+  layoutId: null,
+  revision: 0,
+  autoCenter: false,
+  centerPending: false,
+  mapReportedMissing: false,
   canvas: null,
   ctx: null,
   timer: null,
   // requestVideoFrameCallback 的句柄：有新视频帧才算，天然和画面同步
   rvfc: null,
-  // 守护定时器：B 站换分 P 可能换掉 <video>，换了要重挂循环
-  guard: null,
   loopKind: '',
+  // 视频角色定位（mod）：是否发送小地图切片；最近一次确认「画面里有小地图」的区域
+  locate: false,
+  mapSeen: null,
   lastAngle: -1,
   // 自适应低通的当前值；-1 表示还没初始化
   smooth: -1,
@@ -409,14 +439,13 @@ const BEARING = {
    * ±3px 有效率从 0.88 掉到 0.45，±4px 只剩 0.19。而用户用手拖圆环根本做不到
    * 这个精度（实测打包版默认 SEED 偏 −4.7px 时有效率只有 0.24）。
    *
-   * 做法：**用户点「③ 自动定心」才跑**，跑一次、算准就停，不会自己再触发。
+   * 新布局首次识别到小地图时自动尝试，成功后保存；已有布局可以手动重试。
    * 从画面本身学：青色箭头连通块的质心稳定落在支点后方 0.139×√面积 处
    * （452 帧实测，标准差 0.011）。单帧看有「把尾巴当鼻尖」的假解（相隔约 120°，
    * 置信度分不开），但真支点每帧都在同一位置、假解随朝向移动，多帧投票就能分开。
    *
-   *   active  true = 正在定心（只在手动触发后短暂为真）
-   *   trim    学到的圆心修正（视频像素，相对用户框选的点）；成功后立刻生效，
-   *           随后由主进程把修正写进该视频的标定并回传，trim 归零
+   *   active  true = 正在定心
+   *   trim    待保存的圆心修正（视频像素），主进程回传已修正的布局后清空
    *   votes   本次会话里各候选支点投出的票
    */
   auto: {
@@ -519,11 +548,10 @@ function grabCenter(roi, scale = 0.62, cap = 320, offX = 0, offY = 0) {
  * 为什么要这么做：`drawImage(video)` 的耗时几乎**与区域大小无关** ——
  * 本机实测抓 64px 和抓 512px 都是约 10ms，而每个区域原本每帧要抓两次
  * （箭头 0.62R + 扇形 1.5R）。扇形大窗本来就完整包住箭头小窗，
- * 所以小窗只要按**取整后的实际起点差**做一次内存复制：
- * 像素与单独抓逐字节相同，识别结果不变，每帧少一次约 10ms 的读帧。
+ * 小窗用原缓冲区、行跨度和起点偏移表示，按原始 RGBA 字节读取像素。
  *
- * 注意起点差不能拿 (bigSize - smallSize) / 2 推：两个窗口各自 round 过，
- * 差 1px 整块像素就错位了，所以直接用两次算出来的 sx/sy 相减。
+ * 起点差来自两个窗口各自取整后的 sx/sy。同一帧的裁片只供同步分析，
+ * 读帧和截图导出仍由 Canvas 提供紧密排列的 ImageData。
  */
 function cropCenterWindow(big, roi, scale = 0.62, cap = 320, offX = 0, offY = 0) {
   const w = centerWindow(roi, scale, cap, offX, offY);
@@ -533,14 +561,9 @@ function cropCenterWindow(big, roi, scale = 0.62, cap = 320, offX = 0, offY = 0)
   const oy = w.sy - big.sy;
   if (ox < 0 || oy < 0 || ox + w.size > big.size || oy + w.size > big.size) return null;
 
-  const src = big.img.data;
-  const dst = new Uint8ClampedArray(w.size * w.size * 4);
-  const rowBytes = w.size * 4;
-  for (let y = 0; y < w.size; y += 1) {
-    const off = ((oy + y) * big.size + ox) * 4;
-    dst.set(src.subarray(off, off + rowBytes), y * rowBytes);
-  }
-  return { img: { data: dst, width: w.size, height: w.size }, size: w.size, step: w.step };
+  const stride = big.img.stride ?? big.size * 4;
+  const offset = (big.img.offset ?? 0) + oy * stride + ox * 4;
+  return { img: { data: big.img.data, width: w.size, height: w.size, stride, offset }, size: w.size, step: w.step };
 }
 
 /**
@@ -562,25 +585,41 @@ function cyanScore(r, g, b) {
   return Math.min(g, b) - r;
 }
 
+function cyanP99(img, size, step, histogram) {
+  histogram.fill(0);
+  if (size <= 0) return -Infinity;
+  const { data, stride = size * 4, offset = 0 } = img;
+  const probeStep = Math.max(step, 4);
+  for (let y = 0; y < size; y += probeStep) {
+    const row = offset + y * stride;
+    for (let x = 0; x < size; x += probeStep) {
+      const i = row + x * 4;
+      histogram[cyanScore(data[i], data[i + 1], data[i + 2]) + 255] += 1;
+    }
+  }
+
+  // 青色分数是 [-255, 255] 的整数，桶计数能精确取到排序后 floor(n * 0.99) 的值。
+  const probesPerSide = Math.ceil(size / probeStep);
+  const count = probesPerSide * probesPerSide;
+  let rankFromEnd = count - 1 - Math.floor(count * 0.99);
+  let bin = 510;
+  while (bin > 0 && rankFromEnd >= histogram[bin]) {
+    rankFromEnd -= histogram[bin];
+    bin -= 1;
+  }
+  return bin - 255;
+}
+
 function analyze(img, size, step) {
-  const d = img.data;
+  const { data: d, stride = size * 4, offset = 0 } = img;
   const c0 = (size - 1) / 2;
 
   // 阈值按本帧自适应，但**下限必须很高**。
   // 实测：原神草地/树影的阴影处 min(g,b)-r 能有 20~90，而角色箭头约 166。
   // 之前把阈值放到 36，结果满屏草地都被当成青色，质心随机乱指 —— 这也解释了
   // 为什么「换个场景就偏到别处」。所以门限抬到 110 上下，只留接近纯青的像素。
-  const probeStep = Math.max(step, 4);
-  const probe = [];
-  for (let y = 0; y < size; y += probeStep) {
-    for (let x = 0; x < size; x += probeStep) {
-      const i = (y * size + x) * 4;
-      probe.push(cyanScore(d[i], d[i + 1], d[i + 2]));
-    }
-  }
-  if (!probe.length) return { valid: false, angle: 0, conf: 0, cyans: 0, tipFrac: 0, spread: 180 };
-  probe.sort((a, b) => a - b);
-  const p99 = probe[Math.min(probe.length - 1, Math.floor(probe.length * 0.99))];
+  const histogram = BEARING.cyanHistogram || (BEARING.cyanHistogram = new Uint32Array(511));
+  const p99 = cyanP99(img, size, step, histogram);
   // 整块画面里都没有接近纯青的像素 → 这一帧根本没有箭头（转场 / 特写 / 对话）
   if (p99 < 100) return { valid: false, angle: 0, conf: 0, cyans: 0, tipFrac: 0, spread: 180 };
   const thr = Math.max(112, p99 * 0.74);
@@ -604,8 +643,9 @@ function analyze(img, size, step) {
   let cyans = 0;
   for (let y = 0; y < size; y += step) {
     const dy = c0 - y; // 屏幕 y 向下，翻成数学坐标（y 向上）
+    const row = offset + y * stride;
     for (let x = 0; x < size; x += step) {
-      const i = (y * size + x) * 4;
+      const i = row + x * 4;
       if (cyanScore(d[i], d[i + 1], d[i + 2]) < thr) continue;
       const dx = x - c0;
       const rho = Math.sqrt(dx * dx + dy * dy);
@@ -1005,7 +1045,9 @@ function angDiff(a, b) {
  */
 
 function analyzeCone(img, size, step) {
-  const d = img.data;
+  const { data: d, stride = size * 4, offset = 0 } = img;
+  const sampleStride = step * stride;
+  const sampleBytes = step * 4;
   const c0 = (size - 1) / 2;
   const NA = 120; // 3° 一格
   const NR = 12;  // 径向 12 层
@@ -1044,6 +1086,8 @@ function analyzeCone(img, size, step) {
       cell,
       mask: new Uint8Array(nx * nx),
       tmp: new Uint8Array(nx * nx),
+      whiteCore: new Uint8Array(nx * nx),
+      whiteQueue: new Int32Array(nx * nx),
       sR: new Float32Array(NC),
       sG: new Float32Array(NC),
       sB: new Float32Array(NC),
@@ -1076,38 +1120,87 @@ function analyzeCone(img, size, step) {
    * 阈值取得很高（最暗通道 ≥ 236）：白膜叠在浅色地形上最多到 230 上下，
    * 不能把扇形自己当图标剔掉；图标的灰边交给下面的膨胀。 */
   let cyanHits = 0;
+  let whiteCount = 0;
+  let paleCount = 0;
   for (let gy = 0; gy < nx; gy += 1) {
-    const row = gy * step * size;
+    const row = offset + gy * sampleStride;
     const o = gy * nx;
     for (let gx = 0; gx < nx; gx += 1) {
-      const i = (row + gx * step) * 4;
+      const i = row + gx * sampleBytes;
       const r = d[i];
       const g = d[i + 1];
       const b = d[i + 2];
       if ((g < b ? g : b) - r >= 80) cyanHits += 1;
-      if (r >= 236 && g >= 236 && b >= 236 && (r >= 244 || g >= 244 || b >= 244)) tmp[o + gx] = 1;
+      if (r >= 232 && g >= 232 && b >= 232) paleCount += 1;
+      if (r >= 236 && g >= 236 && b >= 236 && (r >= 244 || g >= 244 || b >= 244)) {
+        tmp[o + gx] = 1;
+        whiteCount += 1;
+      }
     }
   }
   const cyanFrac = nx > 0 ? cyanHits / (nx * nx) : 0;
+  const paleBackground = paleCount > nx * nx / 2;
+  if (paleBackground) {
+    whiteCount = 0;
+    for (let gy = 0; gy < nx; gy += 1) {
+      const row = offset + gy * sampleStride;
+      for (let gx = 0; gx < nx; gx += 1) {
+        const i = row + gx * sampleBytes;
+        const white = d[i] >= 252 && d[i + 1] >= 252 && d[i + 2] >= 252;
+        tmp[gy * nx + gx] = white ? 1 : 0;
+        if (white) whiteCount += 1;
+      }
+    }
+  }
 
-  /* ---- 白核向外膨胀 size/90 像素（363px 窗口约 4px）----
-   * 图标边缘的抗锯齿 / 压缩晕边是「白 + 底色」的混合，恰好等价于一层 α 很大的白膜，
-   * 不剔掉就会在图标两侧各造出一对假边。先横向后纵向做方形膨胀，各两趟线扫。 */
+  /* ---- 只膨胀紧凑白核，不把整片雪地 / 浅色建筑当图标 ----
+   * 白色标点的抗锯齿晕边需要剔除，否则会制造两对假边；但雪地和大块地图建筑
+   * 也会满足单点白阈值。先按连通块筛掉大面积近白区域，再对保留下来的小核膨胀。
+   * 这样保留图标保护，同时不给近白底图制造大洞。 */
+  const { whiteCore: whiteKeep, whiteQueue } = sc;
+  whiteKeep.fill(0);
+  const maxWhiteArea = Math.max(12, Math.floor(nx * nx * 0.06));
+  if (whiteCount <= maxWhiteArea) {
+    whiteKeep.set(tmp);
+  } else {
+    for (let seed = 0; seed < tmp.length; seed += 1) {
+      if (!tmp[seed]) continue;
+      tmp[seed] = 0;
+      whiteQueue[0] = seed;
+      let count = 1;
+      for (let head = 0; head < count; head += 1) {
+        const current = whiteQueue[head];
+        const row = (current / nx) | 0;
+        const col = current - row * nx;
+        for (let yy = Math.max(0, row - 1); yy <= Math.min(nx - 1, row + 1); yy += 1) {
+          for (let xx = Math.max(0, col - 1); xx <= Math.min(nx - 1, col + 1); xx += 1) {
+            const neighbor = yy * nx + xx;
+            if (!tmp[neighbor]) continue;
+            tmp[neighbor] = 0;
+            whiteQueue[count++] = neighbor;
+          }
+        }
+      }
+      if (count <= maxWhiteArea) {
+        for (let index = 0; index < count; index += 1) whiteKeep[whiteQueue[index]] = 1;
+      }
+    }
+  }
+
   const D = Math.max(1, Math.round(size / 90 / step));
   for (let gy = 0; gy < nx; gy += 1) {
     const o = gy * nx;
     let last = -1e9;
     for (let gx = 0; gx < nx; gx += 1) {
-      if (tmp[o + gx] === 1) last = gx;
+      if (whiteKeep[o + gx]) last = gx;
       if (gx - last <= D) mask[o + gx] = 1;
     }
     last = 1e9;
     for (let gx = nx - 1; gx >= 0; gx -= 1) {
-      if (tmp[o + gx] === 1) last = gx;
+      if (whiteKeep[o + gx]) last = gx;
       if (last - gx <= D) mask[o + gx] = 1;
     }
   }
-  // 纵向：mask（横向结果）→ tmp 记成 2，避免和白核的 1 混淆
   for (let gx = 0; gx < nx; gx += 1) {
     let last = -1e9;
     for (let gy = 0; gy < nx; gy += 1) {
@@ -1123,14 +1216,14 @@ function analyzeCone(img, size, step) {
 
   /* ---- 第二遍：把没被图标盖住的像素按极坐标格累加 RGB ---- */
   for (let gy = 0; gy < nx; gy += 1) {
-    const row = gy * step * size;
+    const row = offset + gy * sampleStride;
     const o = gy * nx;
     for (let gx = 0; gx < nx; gx += 1) {
       const c = cellOf[o + gx];
       if (c < 0) continue;
       all[c] += 1;
       if (tmp[o + gx] === 2) continue;
-      const i = (row + gx * step) * 4;
+      const i = row + gx * sampleBytes;
       sR[c] += d[i];
       sG[c] += d[i + 1];
       sB[c] += d[i + 2];
@@ -1197,8 +1290,10 @@ function analyzeCone(img, size, step) {
       const Hg = 255 - og;
       const Hb = 255 - ob;
       const den = Hr * Hr + Hg * Hg + Hb * Hb;
-      if (den < 300) continue;
+      const nearWhite = Math.max(Hr, Hg, Hb) < 18;
+      if (den < 300 && (!nearWhite || den < 108)) continue;
       const a = ((hr - or) * Hr + (hg - og) * Hg + (hb - ob) * Hb) / den;
+      if (nearWhite && Math.max(Math.abs(hr - or), Math.abs(hg - og), Math.abs(hb - ob)) < 1.5) continue;
       if (a > A_MAX) continue;
       /* 三通道必须解出同一个 α：残差容限 = 4 级底噪 + 预期抬升的 30%。
        * 水→陆（R +106、G +77、B +5）联合解出 α≈0.38，但 B 通道残差 52 ≫ 21，判 0；
@@ -1483,111 +1578,112 @@ function viewPayload(view, cone) {
  * extra 用来捎上视角：箭头认不出来不等于视角也丢了（箭头被特效盖住、
  * 扇形反而清楚是常事），这种情况绿弧还得继续走。
  */
-function markInvalid(reason, extra) {
+function markInvalid(reason, extra, mapPresent = true) {
   BEARING.raw.length = 0;
   BEARING.smooth = -1;
   BEARING.ab.theta = -1;
   BEARING.ab.omega = 0;
   BEARING.ab.suspect = 0;
   BEARING.lastAngle = -1;
-  if (!BEARING.invalidSince) BEARING.invalidSince = Date.now();
-  if (Date.now() - BEARING.invalidSince < 1000) return;
-  if (BEARING.reportedValid === false) return;
+  const now = Date.now();
+  if (!BEARING.invalidSince) BEARING.invalidSince = now;
+  const arrowLost = now - BEARING.invalidSince >= 1000;
+  const viewAngle = typeof extra?.view === 'number' ? (90 - extra.view + 360) % 360 : -1;
+  const viewChanged = viewAngle >= 0 &&
+    (BEARING.view.sent < 0 || Math.abs(angDiff(viewAngle, BEARING.view.sent)) > 1.5);
+  const shouldClearArrow = arrowLost && BEARING.reportedValid !== false;
+  const mapMissing = arrowLost && !mapPresent;
+  const mapChanged = !!BEARING.mapReportedMissing !== mapMissing;
+  if (!shouldClearArrow && !mapChanged && !viewChanged) return;
+  if (!shouldClearArrow && !mapChanged && now - BEARING.lastSentAt < 250) return;
 
-  BEARING.reportedValid = false;
-  ipcRenderer.sendToHost('bearing', { ok: false, reason, angle: null, ...(extra || {}) });
+  if (arrowLost) BEARING.reportedValid = false;
+  BEARING.mapReportedMissing = mapMissing;
+  BEARING.lastSentAt = now;
+  BEARING.view.sent = viewAngle;
+  sendBearing({ ok: false, reason: arrowLost ? reason : undefined, angle: null, clearAngle: shouldClearArrow, mapMissing, ...(extra || {}) });
+}
+
+function sendBearing(payload) {
+  ipcRenderer.sendToHost('bearing', { ...payload, layoutId: BEARING.layoutId, revision: BEARING.revision });
+}
+
+function centeredPatch(img, size, width, dx = 0, dy = 0) {
+  const x = Math.round((size - width) / 2) + dx;
+  const y = Math.round((size - width) / 2) + dy;
+  const stride = img.stride ?? size * 4;
+  const offset = (img.offset ?? 0) + y * stride + x * 4;
+  return { data: img.data, width, height: width, stride, offset };
+}
+
+function analyzeArrowWithRecovery(img, size, step) {
+  const base = analyze(img, size, step);
+  if (base.valid || size < 100 || base.cyans * step * step < size * size * 0.025) return base;
+  const shift = Math.round(size * 0.025);
+  const width = size - shift * 2;
+  const candidates = [];
+  for (const [dx, dy] of [[-shift, 0], [shift, 0], [0, -shift], [0, shift],
+    [-shift, -shift], [shift, shift], [-shift, shift], [shift, -shift]]) {
+    const result = analyze(centeredPatch(img, size, width, dx, dy), width, step);
+    if (!result.valid || result.conf < 0.5 || result.tipFrac > 0.28 ||
+        Math.hypot(result.bcX - result.center, result.bcY - result.center) > width * 0.1 ||
+        result.area * step * step > width * width * 0.1) continue;
+    candidates.push(result);
+  }
+  let cluster = [];
+  for (const candidate of candidates) {
+    const group = candidates.filter((other) => Math.abs(angDiff(other.angle, candidate.angle)) <= 12);
+    if (group.length > cluster.length) cluster = group;
+  }
+  if (cluster.length < 3 || cluster.length * 2 <= candidates.length) return base;
+  const best = cluster.reduce((choice, current) => current.conf > choice.conf ? current : choice);
+  const delta = cluster.reduce((sum, current) => sum + angDiff(current.angle, best.angle), 0) / cluster.length;
+  return { ...best, angle: (best.angle + delta + 360) % 360, conf: Math.min(best.conf, 0.68) };
+}
+
+function analyzeConeWithRecovery(img, size, step) {
+  const outer = analyzeCone(img, size, step);
+  if (size < 380 || outer.cyanFrac < MAP_CYAN_FRAC_MIN ||
+      (outer.valid && Math.min(outer.dbg.rise, outer.dbg.fall) >= 0.095)) return outer;
+  const width = Math.round(size * 0.64);
+  const inner = analyzeCone(centeredPatch(img, size, width), width, 1);
+  if (!inner.valid || Math.min(inner.dbg.rise, inner.dbg.fall) < 0.14 ||
+      (outer.valid && Math.abs(angDiff(inner.deg, outer.deg)) < 18)) return outer;
+  return { ...inner, cyanFrac: outer.cyanFrac, conf: Math.min(inner.conf, 0.75) };
 }
 
 function tickBearing() {
   if (!BEARING.enabled) return;
   BEARING.ticks = (BEARING.ticks || 0) + 1;
 
-  if (!BEARING.rois.length) {
-    markInvalid('还没框选小地图');
+  const roi = BEARING.roi;
+  if (!roi) {
+    markInvalid('没有视频小地图布局', null, false);
     return;
   }
 
-  // 逐个区域试，取置信度最高的一块。布局在原生迷你地图和放大贴片之间切换时，
-  // 不匹配的区域会被判无效，匹配的那块自然接管。
-  let best = null;
-  let seen = null;
-  let cone = null;
-  let mapCyan = 0;   // 所有 ROI 里最高的青色比例（布局切换时别取错区域）
-
-  // 自动定心：当前生效的圆心修正。为 0 时下面走和旧实现完全一样的路径。
-  const A = BEARING.auto;
-  const tx = A ? A.trim.x : 0;
-  const ty = A ? A.trim.y : 0;
-  // 定心要复用「本帧已经抓好的大窗」，顺手记下哪个 ROI 出了最佳箭头 / 青色最多
-  let bestGrab = null;
-  let bestRoi = null;
-  let bestIdx = -1;
-  let cyanGrab = null;
-  let cyanRoi = null;
-  let cyanIdx = -1;
-  let cyanBest = -1;
-
-  for (let i = 0; i < BEARING.rois.length; i += 1) {
-    const roi = BEARING.rois[i];
-    // 一帧只读一次视频画面：先抓扇形大窗，箭头小窗从里面裁。
-    // 原来两个通道各抓一次、每次约 10ms（与窗口大小无关），30fps 下白占半帧预算。
-    let gc = grabCenter(roi, 1.5, 512, tx, ty);
-    let g = gc ? cropCenterWindow(gc, roi, 0.62, 320, tx, ty) : null;
-    if (!g) {
-      // 修正后窗口贴到画面外（或大窗抓不到）：退回用户圆心，别把两路一起丢掉
-      gc = grabCenter(roi, 1.5, 512);
-      g = (gc && cropCenterWindow(gc, roi)) || grabCenter(roi);
-    }
-    if (!gc && !g) continue;
-
-    if (g) {
-      const r = analyze(g.img, g.size, g.step);
-      if (!seen || r.conf > seen.conf) seen = r;
-      if (r.valid && (!best || r.conf > best.conf)) {
-        best = { ...r, size: g.size };
-        bestGrab = gc;
-        bestRoi = roi;
-        bestIdx = i;
-      }
-    }
-
-    // 扇形每帧都要算，且必须换**大窗口**：几何通道的 0.62R 中心小窗
-    // 看不到径向衰减，等于把「内浓外淡」这个关键证据直接丢掉。
-    // 大窗口按 step=2 跳采，扫描像素数与几何通道同量级。
-    if (gc) {
-      const cn = analyzeCone(gc.img, gc.size, gc.step);
-      mapCyan = Math.max(mapCyan, cn.cyanFrac || 0);
-      // 扇形恒在：连 invalid 的结果也交给 updateView 走宽限，别在采集层就丢掉
-      if (!cone || cn.conf > cone.conf) cone = { ...cn, size: gc.size };
-      if ((cn.cyanFrac || 0) > cyanBest) {
-        cyanBest = cn.cyanFrac || 0;
-        cyanGrab = gc;
-        cyanRoi = roi;
-        cyanIdx = i;
-      }
-    }
+  const { x: trimX, y: trimY } = BEARING.auto.trim;
+  let large = grabCenter(roi, 1.5, 512, trimX, trimY);
+  let small = large && cropCenterWindow(large, roi, 0.62, 320, trimX, trimY);
+  if (!small) {
+    if (trimX || trimY) large = grabCenter(roi, 1.5, 512);
+    small = (large && cropCenterWindow(large, roi)) || grabCenter(roi);
   }
 
+  const seen = small && analyzeArrowWithRecovery(small.img, small.size, small.step);
+  const best = seen?.valid ? { ...seen, size: small.size } : null;
+  const candidate = large && analyzeConeWithRecovery(large.img, large.size, large.step);
+  const mapPresent = !!best || (candidate?.cyanFrac || 0) >= MAP_CYAN_FRAC_MIN;
+  const cone = mapPresent && candidate?.valid ? { ...candidate, size: large.size } : null;
   const now = Date.now();
+  const playing = video && !video.paused && !video.ended;
+  if (BEARING.centerPending && large && mapPresent && playing) beginAutoCenter(now, false);
+  if (BEARING.auto.active) autoCenterStep(roi, large, mapPresent && playing, now);
 
-  // 记下这一帧「真的有小地图」的那块区域（和箭头用的是同一个圆心修正），视频角色定位要用
-  const mapRoi = best ? bestRoi : cyanBest >= MAP_CYAN_FRAC_MIN ? cyanRoi : null;
-  if (mapRoi) BEARING.mapSeen = { roi: mapRoi, tx, ty, at: now };
+  // 视频角色定位（mod）：记下这一帧「真的有小地图」的区域和圆心修正，位置点按它切视频小地图
+  if (mapPresent) BEARING.mapSeen = { roi, tx: trimX, ty: trimY, at: now };
 
-  /* 手动自动定心：只有用户点了「③ 自动定心」才跑；算准一次就停，不会自己重来。
-   * 用本帧已经抓好、尚未被其他逻辑改写的大窗做尝试，不额外读视频。 */
-  if (A && A.active) {
-    const target = bestGrab
-      ? { roi: bestRoi, gc: bestGrab, idx: bestIdx }
-      : { roi: cyanRoi, gc: cyanGrab, idx: cyanIdx };
-    if (target && target.roi) {
-      autoCenterStep(target.roi, target.idx, target.gc, !!best || cyanBest >= MAP_CYAN_FRAC_MIN, now);
-    }
-  }
-
-  // 视角通道独立于行进通道，先把它算出来。几何彻底失效时它可能还有值。
-  // 门控只管「小地图在不在」，不管「这一帧有没有认出扇形」—— 后者由宽限兜。
-  const view = updateView(cone, now, mapCyan >= MAP_CYAN_FRAC_MIN);
+  const view = updateView(cone, now, mapPresent);
 
   if (!best) {
     // 只在第一次失配时打一行日志，避免每帧刷屏
@@ -1601,17 +1697,18 @@ function tickBearing() {
     // 箭头认不出来时**不再**拿扇形冒充行进方向 —— 镜头可以独立于角色转，
     // 那样画出去的是视角不是走向。但视角本身要是还在，绿弧得继续走，
     // 否则外环会跟着箭头一起卡住。
-    markInvalid('画面里没有小地图', view ? viewPayload(view, cone) : null);
+    markInvalid(mapPresent ? '暂未识别到玩家箭头' : '画面里没有小地图', view ? viewPayload(view, cone) : null, mapPresent);
     return;
   }
 
   BEARING.explained = false;
   BEARING.invalidSince = 0;
+  BEARING.mapReportedMissing = false;
 
   // 三路一致性：几何说了算，扇形只加/减置信，不改角度。
   // 让扇形改角度是危险的 —— 镜头可以独立于角色转，一改就把行进方向带歪。
   let conf = best.conf;
-  if (cone && !best.fromCone) {
+  if (cone && cone.valid && cone.conf > 0.12 && !best.fromCone) {
     const d = Math.abs(angDiff(cone.deg, best.angle));
     if (d < 25) conf = Math.min(1, conf + 0.12);
     else if (d > 60 && conf < 0.55) conf *= 0.7;
@@ -1625,7 +1722,7 @@ function tickBearing() {
           .map((c) => `${c.deg.toFixed(0)}°/${c.r.toFixed(0)}/${c.span}`)
           .join(' ')}，鼻尖 ${best.noseDeg}°，钝度 ${best.noseFlat}，` +
         `扇形 ${cone ? `${cone.deg.toFixed(0)}°/${(cone.conf * 100).toFixed(0)}%` : '无'}，` +
-        `采样 ${best.size}px，共 ${BEARING.rois.length} 个区域）`
+        `采样 ${best.size}px）`
     );
   }
 
@@ -1635,8 +1732,8 @@ function tickBearing() {
     best.angle,
     conf,
     now,
-    cone ? cone.deg : -1,
-    cone ? cone.conf : 0
+    cone && cone.valid && cone.conf > 0.12 ? cone.deg : -1,
+    cone && cone.valid && cone.conf > 0.12 ? cone.conf : 0
   );
   // 原始观测只留最近 5 帧，纯诊断用（state() 里能取到）
   BEARING.raw.push(best.angle);
@@ -1645,7 +1742,7 @@ function tickBearing() {
   // out === null：这一帧被判为「疑似反向」，箭头保持不动。
   // 但视角是**独立通道**，必须照常送 —— 否则绿弧会跟着箭头一起卡住半秒。
   if (out === null) {
-    ipcRenderer.sendToHost('bearing', {
+    sendBearing({
       ok: true,
       angle: BEARING.lastAngle < 0 ? (90 - best.angle + 720) % 360 : (90 - BEARING.lastAngle + 720) % 360,
       confidence: conf,
@@ -1684,7 +1781,7 @@ function tickBearing() {
    * 顺便和「0=北、顺时针」这个业界约定对齐，日志读起来也直观。
    */
   const compass = (90 - out + 720) % 360;
-  ipcRenderer.sendToHost('bearing', {
+  sendBearing({
     ok: true,
     angle: compass,
     confidence: conf,
@@ -1705,8 +1802,8 @@ const AC_RING = 24;
 const AC_TOL = 20;
 /* 连通块最小面积（像素）。低于它多半是噪声或图标碎片，不参与定心。 */
 const AC_MIN_BLOB = 40;
-/* 手动模式下每 120ms 尝试一次（用户主动在等，尽量快；一次尝试约 12ms 计算）。 */
 const AC_ATTEMPT_MS = 120;
+const AC_BACKGROUND_ATTEMPT_MS = 400;
 /* 投票保鲜期：真支点每帧都在同一处，假支点随朝向移动；窗口里角色转过向，票数自然拉开。 */
 const AC_VOTE_TTL_MS = 15000;
 /* 锁定门槛：至少 6 票，且至少是次优簇的 2 倍。 */
@@ -1858,24 +1955,21 @@ function decideAutoCenter(votes, now) {
   return { x: Math.round(top.x), y: Math.round(top.y), n: top.n, rival };
 }
 
-/**
- * 开始一次手动定心（由「③ 自动定心」按钮触发）。
- * 只置状态，真正的尝试在 tickBearing 每帧调用 autoCenterStep 时做。
- */
-function beginAutoCenter(now = Date.now()) {
+function beginAutoCenter(now = Date.now(), manual = true) {
   const A = BEARING.auto;
+  BEARING.centerPending = false;
   A.active = true;
+  A.manual = manual;
   A.trim.x = 0;
   A.trim.y = 0;
   A.votes.length = 0;
   A.attempts = 0;
   A.lastAttemptAt = 0;
   A.deadline = now + AC_SESSION_MS;
-  console.log('[跟跑助手] 手动自动定心开始');
 }
 
 /** 结束本次定心并把结果回报给渲染进程（渲染进程再让主进程把修正写进标定）。 */
-function finishAutoCenter(result) {
+function finishAutoCenter(result, manual = BEARING.auto.manual) {
   const A = BEARING.auto;
   const wasActive = A.active;
   A.active = false;
@@ -1884,7 +1978,7 @@ function finishAutoCenter(result) {
     A.trim.x = 0;
     A.trim.y = 0;
   }
-  const payload = { phase: 'done', ...result, attempts: A.attempts };
+  const payload = { phase: 'done', ...result, manual, layoutId: BEARING.layoutId, revision: BEARING.revision, attempts: A.attempts };
   try {
     ipcRenderer.sendToHost('bearing-autocenter', payload);
   } catch {
@@ -1906,7 +2000,7 @@ function finishAutoCenter(result) {
  * 手动定心的一帧：按时间节流做尝试、投票，锁定后把修正交给 finishAutoCenter。
  * 学到的支点和当前圆心差 ≤2px 时视为「圆心本来就准」，不动它。
  */
-function autoCenterStep(roi, roiIndex, big, mapPresent, now) {
+function autoCenterStep(roi, big, mapPresent, now) {
   const A = BEARING.auto;
   if (!A.active) return;
   if (now >= A.deadline) {
@@ -1915,22 +2009,14 @@ function autoCenterStep(roi, roiIndex, big, mapPresent, now) {
   }
   // 这一帧没有小地图：不投票，等下一帧（deadline 照样在走）
   if (!big || !mapPresent) return;
-  if (now - A.lastAttemptAt < AC_ATTEMPT_MS) return;
+  const cadence = A.manual ? AC_ATTEMPT_MS : AC_BACKGROUND_ATTEMPT_MS;
+  if (now - A.lastAttemptAt < cadence) return;
   A.lastAttemptAt = now;
   A.attempts += 1;
 
   autoCenterAttempt(roi, big, now);
   const lock = decideAutoCenter(A.votes, now);
-  if (!lock) {
-    if (A.attempts % 10 === 0) {
-      try {
-        ipcRenderer.sendToHost('bearing-autocenter', { phase: 'progress', attempts: A.attempts });
-      } catch {
-        /* 页面正在卸载 */
-      }
-    }
-    return;
-  }
+  if (!lock) return;
 
   const dx = lock.x - A.trim.x;
   const dy = lock.y - A.trim.y;
@@ -1950,7 +2036,6 @@ function autoCenterStep(roi, roiIndex, big, mapPresent, now) {
     dy: lock.y,
     dcx: vw ? lock.x / vw : 0,
     dcy: vh ? lock.y / vh : 0,
-    roiIndex,
     votes: lock.n,
     rival: lock.rival
   });
@@ -1975,14 +2060,12 @@ function startBearingLoop() {
   BEARING.logged = false;
   BEARING.invalidSince = 0;
   BEARING.reportedValid = null;
+  BEARING.mapReportedMissing = false;
   BEARING.explained = false;
-  // 视角通道独立重置：切视频/切分 P 后镜头位置全变了，沿用旧值会先指错一下
-  BEARING.view.theta = -1;
-  BEARING.view.sent = -1;
-  BEARING.view.conf = 0;
-  BEARING.view.src = '';
-  // 识别循环从头开始：定心结果不再可靠，重新学
+  Object.assign(BEARING.view, { theta: -1, sent: -1, conf: 0, src: '', pending: -1, t: 0 });
   resetAutoCenter('识别循环重新开始');
+  BEARING.centerPending = !!BEARING.roi && BEARING.autoCenter;
+  sendBearing({ clear: true });
 
   const v = video;
   if (!v) return;
@@ -2007,14 +2090,6 @@ function startBearingLoop() {
     BEARING.loopKind = 'timer';
     BEARING.timer = setInterval(tickBearing, 50);
   }
-
-  // 守护：B 站切换分 P 时可能整个换掉 <video>，换了就重挂循环
-  BEARING.guard = setInterval(() => {
-    if (!BEARING.enabled) return;
-    if (video && video.isConnected) return;
-    bind(pickVideo());
-    if (video) startBearingLoop();
-  }, 2000);
 }
 
 function stopBearingLoop() {
@@ -2028,8 +2103,6 @@ function stopBearingLoop() {
   BEARING.rvfc = null;
   if (BEARING.timer) clearInterval(BEARING.timer);
   BEARING.timer = null;
-  if (BEARING.guard) clearInterval(BEARING.guard);
-  BEARING.guard = null;
   BEARING.loopKind = '';
 }
 
@@ -2043,7 +2116,8 @@ try {
     state: () => ({
       enabled: BEARING.enabled,
       loopKind: BEARING.loopKind,
-      rois: BEARING.rois,
+      roi: BEARING.roi,
+      layoutId: BEARING.layoutId,
       raw: BEARING.raw.slice(),
       smooth: BEARING.smooth,
       lastAngle: BEARING.lastAngle,
@@ -2079,11 +2153,11 @@ try {
       return cells.join('\n');
     },
     grab: (roi) => {
-      const g = grabCenter(roi || BEARING.rois[0]);
+      const g = grabCenter(roi || BEARING.roi);
       if (!g) return { ok: false };
       const r = analyze(g.img, g.size, g.step);
       // 顺手把扇形也跑一遍，方便一次拿到两路证据做对比（同样用大窗口）
-      const gc = grabCenter(roi || BEARING.rois[0], 1.5, 512);
+      const gc = grabCenter(roi || BEARING.roi, 1.5, 512);
       const c = gc ? analyzeCone(gc.img, gc.size, gc.step) : null;
       return { ok: true, size: g.size, step: g.step, ...r, cone: c, ab: { ...BEARING.ab } };
     },
@@ -2262,14 +2336,14 @@ try {
     },
     // 把当前窗口存成基准帧
     markPrev: (roi) => {
-      const g = grabCenter(roi || BEARING.rois[0]);
+      const g = grabCenter(roi || BEARING.roi);
       if (!g) return false;
       BEARING.prev = { data: new Uint8ClampedArray(g.img.data), size: g.size };
       return true;
     },
     // 与基准帧做 SAD，返回地图内容的平移量 → 换算成行进方向
     flow: (roi) => {
-      const g = grabCenter(roi || BEARING.rois[0]);
+      const g = grabCenter(roi || BEARING.roi);
       const A = BEARING.prev;
       if (!g || !A || A.size !== g.size) return { ok: false, why: 'no baseline' };
       const size = g.size;
@@ -2403,7 +2477,8 @@ function grabFrameWithRoi() {
   ctx.strokeStyle = '#ff0000';
   ctx.lineWidth = 1.5;
 
-  for (const roi of BEARING.rois) {
+  const roi = BEARING.roi;
+  if (roi) {
     const cx = roi.cx * video.videoWidth * k;
     const cy = roi.cy * video.videoHeight * k;
     const r = Math.max(6, roi.r * video.videoWidth * k);
@@ -2453,84 +2528,52 @@ function videoRectInfo() {
   };
 }
 
-function setBearing(cfg = {}) {
-  // 区域列表是主入口；旧的单区域参数保留兼容
-  if (Array.isArray(cfg.rois)) {
-    const next = cfg.rois
-      .filter((r) => r && Number.isFinite(r.cx) && Number.isFinite(r.cy) && Number.isFinite(r.r))
-      .slice(0, 4);
-    // 同一份配置会被反复下发，区域真变了才清掉自动定心的学习结果
-    if (JSON.stringify(next) !== JSON.stringify(BEARING.rois)) resetAutoCenter('识别区域变化');
-    BEARING.rois = next;
-  } else if (Number.isFinite(cfg.mapCx)) {
-    const next = [{ cx: cfg.mapCx, cy: cfg.mapCy, r: cfg.mapR }];
-    if (JSON.stringify(next) !== JSON.stringify(BEARING.rois)) resetAutoCenter('识别区域变化');
-    BEARING.rois = next;
+function setBearing(config = {}) {
+  // 视频角色定位（mod）：要不要往浮窗送小地图切片（叠加层拿它和你的游戏小地图比对）
+  if (typeof config.locate === 'boolean') BEARING.locate = config.locate;
+  if (config.on !== undefined) {
+    const changed = BEARING.enabled !== !!config.on || BEARING.layoutId !== config.layoutId || BEARING.revision !== config.revision;
+    if (changed) {
+      resetAutoCenter('布局或显示状态变化');
+      const roi = config.roi;
+      BEARING.roi = roi && [roi.cx, roi.cy, roi.r].every(Number.isFinite) ? roi : null;
+      BEARING.layoutId = config.layoutId;
+      BEARING.revision = config.revision;
+      BEARING.autoCenter = !!config.autoCenter;
+      BEARING.enabled = !!config.on;
+      if (!BEARING.enabled) stopBearingLoop();
+      else if (video) startBearingLoop();
+      else bind(pickVideo());
+    }
   }
+  syncLocatePatches();
 
-  if (cfg.dump) {
-    const first = BEARING.rois[0];
-    const g = first ? grabCenter(first) : null;
-    if (!g) {
+  if (config.dump) {
+    const sample = BEARING.roi ? grabCenter(BEARING.roi) : null;
+    if (!sample) {
       ipcRenderer.sendToHost('bearing-dump', {
         dataUrl: '',
         error: video ? '坐标越界或像素读取被拒' : '还没找到 video 元素'
       });
-    } else {
-      let opaque = 0;
-      const px = g.img.data;
-      for (let i = 3; i < px.length; i += 4) if (px[i] > 0) opaque += 1;
-
-      try {
-        ipcRenderer.sendToHost('bearing-dump', {
-          dataUrl: BEARING.canvas.toDataURL('image/png'),
-          frame: grabFrameWithRoi(),
-          size: g.size,
-          vw: video.videoWidth,
-          vh: video.videoHeight,
-          ready: video.readyState,
-          opaque,
-          total: g.size * g.size,
-          src: (video.currentSrc || '').slice(0, 24),
-          rois: BEARING.rois
-        });
-      } catch (err) {
-        console.warn('[跟跑助手] 导出小地图截图失败', err.message);
-      }
+      return;
     }
-  }
-
-  // 视频角色定位：要不要往浮窗送小地图切片（叠加层拿它和你的游戏小地图比对）
-  if (typeof cfg.locate === 'boolean') BEARING.locate = cfg.locate;
-
-  // 纯 dump 调用（只抓一帧比对，不动识别开关）
-  if (cfg.on === undefined) {
-    syncLocatePatches();
-    return;
-  }
-
-  const on = !!cfg.on;
-  BEARING.enabled = on;
-  syncLocatePatches();
-
-  if (on) {
-    if (!BEARING.guard && !BEARING.rvfc) {
-      if (!video) bind(pickVideo());
-
-      // 打一行画面几何信息：标定坐标对不上时，这是唯一能直接核对的依据
-      const info = videoRectInfo();
-      if (info.ok) {
-        console.log(
-          `[跟跑助手] 视频元素 ${Math.round(info.w)}×${Math.round(info.h)} @(${Math.round(info.x)}, ${Math.round(info.y)})` +
-            ` · 视口 ${info.vpW}×${info.vpH} · 源 ${info.vw}×${info.vh} · object-fit=${info.fit}`
-        );
-      }
-
-      startBearingLoop();
+    let opaque = 0;
+    const pixels = sample.img.data;
+    for (let index = 3; index < pixels.length; index += 4) if (pixels[index] > 0) opaque += 1;
+    try {
+      ipcRenderer.sendToHost('bearing-dump', {
+        dataUrl: BEARING.canvas.toDataURL('image/png'),
+        frame: grabFrameWithRoi(),
+        size: sample.size,
+        vw: video.videoWidth,
+        vh: video.videoHeight,
+        opaque,
+        total: sample.size * sample.size,
+        rois: [BEARING.roi]
+      });
+    } catch (error) {
+      console.warn('[跟跑助手] 导出小地图截图失败', error.message);
     }
-  } else if (BEARING.guard || BEARING.rvfc || BEARING.timer) {
-    stopBearingLoop();
-    ipcRenderer.sendToHost('bearing', { ok: false });
   }
 }
 
@@ -2572,7 +2615,7 @@ function reportLocateDiag() {
   try {
     ipcRenderer.sendToHost('locate-diag', {
       ...locateDiag,
-      rois: BEARING.rois.length,
+      rois: BEARING.roi ? 1 : 0,
       bearingOn: !!BEARING.enabled,
       loop: BEARING.loopKind || '',
       mapSeenAgoMs: m ? Date.now() - m.at : -1,
@@ -2669,6 +2712,8 @@ function apply(msg) {
     return;
   }
   if (msg.cmd === 'presentation') {
+    if (msg.token !== playbackToken) return;
+    immersionSession = msg.immersionSession;
     setVideoOnly(!!msg.videoOnly);
     return;
   }
@@ -2688,31 +2733,18 @@ function apply(msg) {
   if (msg.cmd === 'play' && !video) pendingPlay = true;
   if (msg.cmd === 'pause') pendingPlay = false;
 
-  // 手动自动定心：用户点了「③ 自动定心」才进来。前置条件不满足就立刻回报原因。
+  if (msg.cmd === 'autocenter-discard') {
+    if (msg.layoutId === BEARING.layoutId && msg.revision === BEARING.revision && !BEARING.auto.active) {
+      resetAutoCenter('结果未保存');
+    }
+    return;
+  }
   if (msg.cmd === 'autocenter') {
     if (!video) bind(pickVideo());
-    if (!video) {
-      finishAutoCenter({ ok: false, reason: 'no-video' });
-      return;
-    }
-    if (video.paused || video.ended) {
-      finishAutoCenter({ ok: false, reason: 'paused' });
-      return;
-    }
-    if (!BEARING.enabled) {
-      finishAutoCenter({ ok: false, reason: 'disabled' });
-      return;
-    }
-    if (!BEARING.rois.length) {
-      finishAutoCenter({ ok: false, reason: 'no-roi' });
-      return;
-    }
-    beginAutoCenter();
-    try {
-      ipcRenderer.sendToHost('bearing-autocenter', { phase: 'start' });
-    } catch {
-      /* 页面正在卸载 */
-    }
+    const reason = !video ? 'no-video' : video.paused || video.ended ? 'paused' :
+      !BEARING.enabled ? 'disabled' : !BEARING.roi ? 'no-roi' : '';
+    if (reason) finishAutoCenter({ ok: false, reason }, true);
+    else beginAutoCenter();
     return;
   }
 
@@ -2778,6 +2810,17 @@ function apply(msg) {
   push(true);
 }
 
+function reportImmersionSize() {
+  if (!videoOnly || !immersionSession) return;
+  const ready = video?.isConnected && video.readyState >= 1;
+  ipcRenderer.send('player:video-size', {
+    token: playbackToken,
+    immersionSession,
+    width: ready ? video.videoWidth : 0,
+    height: ready ? video.videoHeight : 0
+  });
+}
+
 function setVideoOnly(on) {
   videoOnly = !!on;
   for (const element of document.querySelectorAll('[data-gifa-video-path]')) element.removeAttribute('data-gifa-video-path');
@@ -2801,6 +2844,7 @@ function setVideoOnly(on) {
   for (let parent = video && video.parentElement; parent; parent = parent.parentElement) {
     parent.setAttribute('data-gifa-video-path', '');
   }
+  reportImmersionSize();
 }
 
 /* ------------------------------------------------- 网页版「纯净模式」样式 */
@@ -3282,8 +3326,9 @@ function boot() {
     watchCcButton();
   }, 500);
 
-  // B 站是 SPA，切 P / 换片会重建 <video>，持续轮询兜底
+  // DOM 变更在定时器前由观察器处理。多个 video 仍要兜底检查纯样式变化。
   setInterval(() => {
+    if (hasConfirmedVideo()) return;
     const v = pickVideo();
     if (v && v !== video) bind(v);
     else if (!v && video && !video.isConnected) bind(null);

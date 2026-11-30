@@ -17,7 +17,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-const INCLUDE = ['package.json', 'src', 'build'];
+// 与 package.json 里 electron-builder 的 files 一致：build/ 下只有 icon.ico 进安装包，安装器素材不进
+const INCLUDE = ['package.json', 'src', 'build/icon.ico'];
 const [orig, dir, out] = process.argv.slice(2);
 if (!orig || !dir || !out) {
   console.error('usage: node tools/pack-asar.js <original app.asar> <repo root> <output app.asar>');
