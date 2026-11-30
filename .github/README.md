@@ -1,11 +1,15 @@
-# gifa-mod
+# GIFA · PZJPANG mod
 
-Personal modifications to **原神跟跑助手 / GI-Follow-Assist (GIFA) v0.2.5** by FinalLawer
-(upstream: <https://github.com/FinalLawer/GIFA>, release commit `bc89ba0dfb5d41531bafc9e9606a7d6196205909`).
-Licensed GPL-3.0-only like upstream — see `LICENSE` and `NOTICE`.
+A modified version of **原神跟跑助手 / GI-Follow-Assist (GIFA)** by FinalLawer
+(upstream: <https://github.com/FinalLawer/GIFA>). Licensed GPL-3.0-only like upstream — see `LICENSE` and `NOTICE`.
 
-The first commit is the untouched v0.2.5 app source (as shipped in the release's `app.asar`);
-everything after it is a modification, so `git diff <first commit>` shows exactly what changed.
+This repository is a fork of upstream. Branches:
+
+- **`mod`** (default) — the mod: upstream `v0.2.5` plus the commits below it. `git diff v0.2.5 mod` shows exactly what changed.
+- **`main`** — an untouched copy of upstream `main`, kept in sync with GitHub's *Sync fork* button.
+
+Upstream changes are brought into `mod` by merging `main` (or individual upstream commits) into it.
+This README lives in `.github/` so it doesn't clash with upstream's own `README.md`, which still describes the original app.
 
 ## What this mod adds
 
