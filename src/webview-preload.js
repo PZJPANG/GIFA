@@ -2832,9 +2832,12 @@ function setVideoOnly(on) {
   if (!videoOnlyStyle && document.documentElement) {
     videoOnlyStyle = document.createElement('style');
     videoOnlyStyle.textContent = `
-      html, body { background: #000 !important; overflow: hidden !important; }
+      /* html / body 也在 video 的祖先链上会被打上 data-gifa-video-path；属性选择器比 html 优先级高，
+         以前那条 overflow: visible 把这里的 hidden 盖掉了，隐藏的整页（约 1100×3000）于是露出两条滚动条 */
+      html, body, html[data-gifa-video-path], body[data-gifa-video-path] { background: #000 !important; overflow: hidden !important; }
+      html, body, body * { scrollbar-width: none !important; }
       body * { visibility: hidden !important; }
-      [data-gifa-video-path] { transform: none !important; contain: none !important; overflow: visible !important; }
+      [data-gifa-video-path]:not(html):not(body) { transform: none !important; contain: none !important; overflow: visible !important; }
       video[data-gifa-video] { visibility: visible !important; position: fixed !important; inset: 0 !important;
         width: 100vw !important; height: 100vh !important; max-width: none !important; max-height: none !important;
         margin: 0 !important; object-fit: contain !important; z-index: 2147483647 !important; }
